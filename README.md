@@ -2,30 +2,42 @@
 
 Zigbee status light for agent state. No cloud.
 
-- ESP32-C6 (Waveshare ESP32-C6-LCD-1.47) = Zigbee coordinator, USB serial in.
-- RGB bulb (innr) on the coordinator's network. The C6 sends ZCL On/Level/Color commands.
-- `daemon/statusd.py` runs on the work machine. It holds the serial port and turns
-  agent state into one-line commands.
+- ESP32-C6 (Waveshare ESP32-C6-LCD-1.47) = Zigbee coordinator + RGB bulb controller, USB serial in.
+- RGB bulb (innr) joins the coordinator's own network. The C6 sends ZCL On/Level/Color commands.
+- `daemon/statusd.py` runs on the work machine. It serves `GET /RUN` on localhost and forwards one line to the C6.
 
-## Protocol (serial, 115200, one command per line)
+## Protocol (HTTP to the daemon, or one serial line per command at 115200)
 
-| Command    | Bulb behavior          |
-|------------|------------------------|
-| `RUN`      | cyan, steady           |
-| `DONE`     | green, steady          |
-| `ATTN`     | amber, slow pulse      |
-| `IDLE`     | off                    |
-| `PING`     | firmware replies `OK <fw-version>` |
+| Command    | Bulb behavior                                  |
+|------------|------------------------------------------------|
+| `RUN`      | on, full brightness, cyan                      |
+| `DONE`     | on, full brightness, green                     |
+| `ATTN`     | on, amber, on/off blink every 800 ms           |
+| `IDLE`     | off                                            |
+| `PAIR`     | open the Zigbee network for joining (180 s)    |
+| `SCAN`     | re-run bulb discovery + binding                |
 
-The firmware applies the last command at once. On power-up it blinks white,
-then restores IDLE. The bulb state is re-sent after any Zigbee reconnect.
+The firmware is a Zigbee coordinator: it forms a network, opens it for joining,
+finds the first device with On/Off + Level + ColorControl clusters, binds those
+clusters, and re-sends the current state when a bind lands. Discovery retries
+every 5 s while no bulb is bound. The daemon re-sends the last state after a
+serial reconnect.
 
 ## Layout
 
-- `firmware/` — ESP-IDF (v5.5, target esp32c6) + esp-zigbee-sdk coordinator. Pass 1: bulb only. Pass 2: LVGL status screen on the 1.47" LCD.
-- `daemon/` — Python 3, pyserial. `statusd set RUN` posts state and exits; the daemon holds the port and forwards.
+- `firmware/` — ESP-IDF v5.5, target esp32c6, `espressif/esp-zigbee-lib` from the component registry. Pass 1: bulb only (built clean). Pass 2 (not started): LVGL status screen on the 1.47" LCD.
+- `daemon/` — Python 3. `python3 daemon/statusd.py --port /dev/ttyACM0`, then `curl localhost:7788/RUN`. `--dry-run` logs without a device. Needs `pyserial` for real use.
+
+## Build and flash
+
+```
+cd ~/esp/esp-idf-v5.5 && . ./export.sh
+cd ~/projects/agent-status-light/firmware
+idf.py set-target esp32c6 && idf.py build
+idf.py -p /dev/ttyACM0 flash monitor   # port may be /dev/ttyUSB0; watch idf.py list-ports
+```
 
 ## Hardware notes
 
-- Board: Waveshare ESP32-C6-LCD-1.47 (ESP32-C6FH8, 802.15.4 radio on-board).
-- Bulb: innr A19 RGB (Zigbee 3.0). Pair by power-cycling the bulb 5x until it blinks, then open the network on the coordinator.
+- Board: Waveshare ESP32-C6-LCD-1.47 (ESP32-C6, 802.15.4 radio on-chip). The console (and the serial protocol) uses the board's USB-serial path; if you see no console output, set `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` instead.
+- Bulb: innr A19 RGB (Zigbee 3.0). Pair: power-cycle the bulb 5x until it blinks, then it joins the open network; firmware binds it automatically. IKEA bulbs must be old TRÅDFRI (Zigbee), not the 2025+ Matter-over-Thread line.
