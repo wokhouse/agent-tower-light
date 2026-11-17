@@ -32,6 +32,7 @@
 #include "ezbee/zha.h"
 
 #include "agent_status_light.h"
+#include "display.h"
 
 static const char *TAG = "AGENT-LIGHT";
 
@@ -41,15 +42,9 @@ static const char *TAG = "AGENT-LIGHT";
 #define HUE_AMBER  21  /*  30 deg: needs attention      */
 #define SAT_FULL   254
 
-typedef enum {
-    ST_IDLE,
-    ST_RUN,
-    ST_DONE,
-    ST_ATTN,
-} agent_state_t;
-
 static volatile agent_state_t g_state       = ST_IDLE;
 static volatile bool          g_bulb_bound  = false;
+static volatile bool          g_join_open   = false;
 static bool                   g_blink_level = false;
 static esp_timer_handle_t     g_blink_timer = NULL;
 static esp_timer_handle_t     g_retry_timer = NULL;
@@ -111,6 +106,13 @@ static void apply_state(agent_state_t st)
     }
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "Applied state %d to bulb", (int)st);
+}
+
+/* Repaint the LCD from current globals. Safe from any task (display_render
+ * locks internally). */
+static void render_screen(void)
+{
+    display_render(g_state, NULL, g_bulb_bound, g_join_open);
 }
 
 /* ---------------- ATTN blink: on/off toggle every 800 ms ------------------- */
@@ -211,6 +213,7 @@ static void zdo_bind_bulb(uint16_t dst_short_addr, uint8_t dst_ep)
     if (g_state == ST_ATTN) {
         blink_start();
     }
+    render_screen();
 }
 
 static void zdo_match_result_cb(const ezb_zdo_match_desc_req_result_t *result, void *user_ctx)
@@ -269,6 +272,7 @@ static void set_state(agent_state_t st)
         blink_stop();
         apply_state(st);
     }
+    render_screen();
 }
 
 static void handle_line(char *line)
@@ -298,6 +302,8 @@ static void handle_line(char *line)
         esp_zigbee_lock_acquire(portMAX_DELAY);
         ezb_bdb_open_network(180);
         esp_zigbee_lock_release();
+        g_join_open = true;
+        render_screen();
         ESP_LOGI(TAG, "Network open for joining: 180 s");
     } else if (strcmp(cmd, "SCAN") == 0) {
         esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -350,9 +356,11 @@ static bool signal_handler(const ezb_app_signal_t *app_signal)
                      ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
             /* open the network for bulb joins and keep retrying discovery */
             ezb_bdb_open_network(180);
+            g_join_open = true;
             if (g_retry_timer != NULL) {
                 esp_timer_start_once(g_retry_timer, 2 * 1000 * 1000);
             }
+            render_screen();
         } else {
             ESP_LOGW(TAG, "Network formation failed (0x%02x)", status);
         }
@@ -423,7 +431,10 @@ void app_main(void)
     const esp_timer_create_args_t retry_args = { .callback = retry_cb, .name = "retry" };
     ESP_ERROR_CHECK(esp_timer_create(&retry_args, &g_retry_timer));
 
-    ESP_LOGI(TAG, "agent-status-light pass 1: coordinator + bulb (no display)");
+    display_init();
+    render_screen();
+
+    ESP_LOGI(TAG, "agent-status-light pass 2: coordinator + bulb + LCD");
     xTaskCreate(zigbee_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(serial_task, "serial_cmd", 4096, NULL, 6, NULL);
 }
