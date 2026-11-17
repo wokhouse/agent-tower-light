@@ -44,9 +44,45 @@ static const char *TAG = "AGENT-LIGHT";
 #define BASE_LEVEL  200  /* ZCL 0..254 (~78% brightness) */
 #define HUE_RED    0     /* attention flash              */
 #define SAT_FULL   254
+#define ALERT_MS   1000  /* attention flash hold, ms     */
 
 static uint16_t g_base_mireds = BASE_MIREDS;
 static uint8_t  g_base_level  = BASE_LEVEL;
+static uint8_t  g_alert_hue   = HUE_RED;
+static uint8_t  g_alert_sat   = SAT_FULL;
+static uint16_t g_alert_ms    = ALERT_MS;
+
+/* Settings live in NVS namespace "asl" so they survive reboots and reflashes. */
+static void cfg_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("asl", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_u16(h, "mireds", g_base_mireds);
+    nvs_set_u8(h, "level", g_base_level);
+    nvs_set_u8(h, "a_hue", g_alert_hue);
+    nvs_set_u8(h, "a_sat", g_alert_sat);
+    nvs_set_u16(h, "a_ms", g_alert_ms);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void cfg_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("asl", NVS_READONLY, &h) != ESP_OK) {
+        return; // first boot: defaults stay
+    }
+    uint16_t v;
+    uint8_t  b;
+    if (nvs_get_u16(h, "mireds", &v) == ESP_OK && v >= 140 && v <= 600) g_base_mireds = v;
+    if (nvs_get_u8(h, "level", &b) == ESP_OK && b <= 254) g_base_level = b;
+    if (nvs_get_u8(h, "a_hue", &b) == ESP_OK && b <= 254) g_alert_hue = b;
+    if (nvs_get_u8(h, "a_sat", &b) == ESP_OK && b <= 254) g_alert_sat = b;
+    if (nvs_get_u16(h, "a_ms", &v) == ESP_OK && v >= 100 && v <= 60000) g_alert_ms = v;
+    nvs_close(h);
+}
 
 static volatile bool      g_bulb_bound = false;
 static volatile bool      g_join_open  = false;
@@ -86,7 +122,7 @@ static void send_red(uint16_t transition_ds)
 {
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_t cmd = {
         .cmd_ctrl = { .dst_addr.addr_mode = EZB_ADDR_MODE_NONE, .src_ep = ASL_ENDPOINT_ID },
-        .payload  = { .hue = HUE_RED, .saturation = SAT_FULL, .transition_time = transition_ds },
+        .payload  = { .hue = g_alert_hue, .saturation = g_alert_sat, .transition_time = transition_ds },
     };
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_req(&cmd);
 }
@@ -254,10 +290,10 @@ static void attention_flash(void)
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
     send_on_base(); /* works from a cold (off) bulb too */
-    send_red(1);    /* fade to red over 0.1 s */
+    send_red(1);    /* fade to the alert color over 0.1 s */
     esp_zigbee_lock_release();
-    esp_timer_stop(g_red_timer); /* ignore NOT_RUNNING; restarts the 1 s hold */
-    esp_timer_start_once(g_red_timer, 1000 * 1000);
+    esp_timer_stop(g_red_timer); /* ignore NOT_RUNNING; restarts the hold */
+    esp_timer_start_once(g_red_timer, (uint64_t)g_alert_ms * 1000);
 }
 
 /* Repaint the LCD from current globals. Safe from any task (display_render
@@ -474,6 +510,7 @@ static void handle_line(char *line)
         int   v = a ? atoi(a) : -1;
         if (v >= 140 && v <= 600) {
             g_base_mireds = (uint16_t)v;
+            cfg_save();
             apply_deferred(0);
             ESP_LOGI(TAG, "Baseline color temperature: %d mired (%d K)", v, 1000000 / v);
         }
@@ -482,8 +519,22 @@ static void handle_line(char *line)
         int   v = a ? atoi(a) : -1;
         if (v >= 0 && v <= 254) {
             g_base_level = (uint8_t)v;
+            cfg_save();
             apply_deferred(0);
             ESP_LOGI(TAG, "Baseline level: %d/254", v);
+        }
+    } else if (strcmp(cmd, "ALERT") == 0) {
+        char *a = next_tok(&rest), *b = next_tok(&rest), *c = next_tok(&rest);
+        int   h  = a ? atoi(a) : -1, s = b ? atoi(b) : -1, ms = c ? atoi(c) : -1;
+        if (h >= 0 && h <= 254 && s >= 0 && s <= 254 && ms >= 100 && ms <= 60000) {
+            g_alert_hue = (uint8_t)h;
+            g_alert_sat = (uint8_t)s;
+            g_alert_ms  = (uint16_t)ms;
+            cfg_save();
+            ESP_LOGI(TAG, "Alert: hue %d/254 sat %d/254 for %d ms (hue: 0 red, 42 orange, 85 green, 170 blue, 210 purple)",
+                     h, s, ms);
+        } else {
+            ESP_LOGW(TAG, "ALERT wants: <hue 0-254> <sat 0-254> <ms 100-60000>");
         }
     } else if (strcmp(cmd, "PAIR") == 0) {
         esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -499,7 +550,8 @@ static void handle_line(char *line)
         esp_zigbee_lock_release();
     } else if (strcmp(cmd, "HELP") == 0) {
         ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN|ERR <id> | DROP <id> | CLEAR "
-                       "| USAGE <tok24h> <rate_x10> | WHITE | CT<mired> | LVL<0-254> | PAIR | SCAN");
+                       "| USAGE <tok24h> <rate_x10> | WHITE | CT<mired> | LVL<0-254> "
+                       "| ALERT <hue> <sat> <ms> | PAIR | SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);
     }
@@ -615,6 +667,7 @@ static void zigbee_task(void *arg)
 void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
+    cfg_load();
 
     const esp_timer_create_args_t retry_args = { .callback = retry_cb, .name = "retry" };
     ESP_ERROR_CHECK(esp_timer_create(&retry_args, &g_retry_timer));

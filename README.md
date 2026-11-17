@@ -9,8 +9,8 @@ Zigbee status light for agent state. No cloud.
 ## Look
 
 - The bulb holds a white baseline (warm white at a set brightness) whenever any agent session is active.
-- `ATTN` flashes the bulb red for one second, then returns to white.
-- Any session in error: the bulb holds solid red until that row changes.
+- `ATTN` flashes the bulb in the alert color (default: red) for the hold time (default: 1 s), then returns to white. Both are tunable live with `ALERT`.
+- Any session in error: the bulb holds the alert color solid until that row changes.
 - No sessions: bulb off.
 - The 1.47" LCD shows one line per agent session in a large 2x font, sorted
   by urgency: `x` error and `!` needs you at the top, `>` working in the
@@ -39,9 +39,13 @@ Zigbee status light for agent state. No cloud.
 | `CLEAR` / `IDLE`    | Remove all rows; bulb off                                                              |
 | `CT <mired>`        | White baseline color temperature (140-600; default 370 = 2700 K)                        |
 | `LVL <0-254>`       | White baseline brightness (default 200, ~78%)                                           |
+| `ALERT <hue> <sat> <ms>` | Alert color and hold time: hue/sat 0-254, hold 100-60000 ms. Hue cheat sheet: 0 red, 42 orange, 85 green, 170 blue, 210 purple |
 | `WHITE`             | Re-apply the white baseline immediately                                                 |
 | `PAIR`              | Open the Zigbee network for joining (180 s)                                             |
 | `SCAN`              | Re-run bulb discovery + binding                                                         |
+
+`CT`, `LVL`, and `ALERT` are stored in the ESP's NVS (namespace `asl`). Your settings
+come back after a reboot or a reflash; only a factory reset of NVS restores the defaults.
 
 A bare `RUN`/`DONE`/`ATTN` (no id) acts on the legacy session id `main`. The
 firmware keeps up to 12 sessions. The daemon replays recent commands after a

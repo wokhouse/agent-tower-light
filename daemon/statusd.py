@@ -44,7 +44,7 @@ from typing import Any
 from urllib.parse import unquote
 
 VALID = {"NEW", "RUN", "DONE", "ATTN", "ERR", "TOK", "DROP", "CLEAR", "IDLE",
-         "WHITE", "CT", "LVL", "PAIR", "SCAN", "HELP"}
+         "WHITE", "CT", "LVL", "ALERT", "PAIR", "SCAN", "HELP"}
 
 log = logging.getLogger("statusd")
 
@@ -187,6 +187,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"usage: /CT/<140-600 mired> or /LVL/<0-254>\n")
                 return
             line = f"{cmd} {int(parts[1])}"
+        elif cmd == "ALERT":
+            if len(parts) != 4 or not all(p.isdigit() for p in parts[1:]):
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"usage: /ALERT/<hue 0-254>/<sat 0-254>/<ms 100-60000>  (hue: 0 red, 42 orange, 85 green, 170 blue, 210 purple)\n")
+                return
+            line = "ALERT " + " ".join(parts[1:])
         elif cmd == "NEW":
             if len(parts) < 3:
                 self.send_response(404)
