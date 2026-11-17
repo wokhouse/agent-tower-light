@@ -20,6 +20,15 @@ Usage:
   curl localhost:7788/LVL/200 # white baseline brightness (0-254)
   curl localhost:7788/PAIR    # open the Zigbee network for joining
   curl localhost:7788/SCAN    # re-run discovery/binding
+  curl localhost:7788/TOK/dfs1/12345  # report session dfs1's CUMULATIVE token count
+                                     # daemon derives the 24 h total and tokens/s
+                                     # and pushes a USAGE line to the firmware
+
+Token reports are the caller's job: whatever drives a session (a bot hook, a
+cron) GETs /TOK/<id>/<cumulative-tokens> with its own usage counter. The
+daemon keeps a short history per session, computes the all-session 24 h
+total and a sliding 2-minute tokens/s rate, and refreshes USAGE every 30 s.
+A cumulative value that drops is treated as a session restart (new baseline).
 
 States are re-sent after a serial reconnect, so replugging the cable or
 restarting this daemon does not lose the current light state.
@@ -29,11 +38,12 @@ import argparse
 import logging
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from urllib.parse import unquote
 
-VALID = {"NEW", "RUN", "DONE", "ATTN", "ERR", "DROP", "CLEAR", "IDLE",
+VALID = {"NEW", "RUN", "DONE", "ATTN", "ERR", "TOK", "DROP", "CLEAR", "IDLE",
          "WHITE", "CT", "LVL", "PAIR", "SCAN", "HELP"}
 
 log = logging.getLogger("statusd")
@@ -41,6 +51,62 @@ log = logging.getLogger("statusd")
 replay: list[str] = []  # state-carrying lines, in order; re-sent after a reconnect
 lock = threading.Lock()
 ser: dict[str, Any] = {"port": None}
+
+USAGE_WINDOW = 24 * 3600
+RATE_WINDOW = 120
+usage: dict[str, deque] = {}  # sid -> deque of (ts, cumulative_tokens)
+
+
+def tok_report(sid: str, cum: int) -> None:
+    now = time.time()
+    dq = usage.setdefault(sid, deque(maxlen=400))
+    dq.append((now, max(0, cum)))
+    # keep one sample older than the 24 h window as the baseline
+    while len(dq) > 2 and dq[1][0] < now - USAGE_WINDOW - 3600:
+        dq.popleft()
+
+
+def usage_totals(now: float) -> tuple[int, int]:
+    """Per-session deltas, clamped at zero each, then summed. A restarted
+    session contributes 0 instead of cancelling other sessions' totals."""
+    t24 = rate10 = 0
+    for dq in usage.values():
+        if not dq:
+            continue
+        last = dq[-1][1]
+        b24 = dq[0][1]
+        brt = dq[0][1]
+        for ts, cum in dq:
+            if ts <= now - USAGE_WINDOW:
+                b24 = cum
+            else:
+                break
+        for ts, cum in dq:
+            if ts <= now - RATE_WINDOW:
+                brt = cum
+            else:
+                break
+        t24 += max(0, last - b24)
+        rate10 += max(0, (last - brt) * 10 // RATE_WINDOW)
+    return t24, rate10
+
+
+def push_usage() -> tuple[int, int, bool]:
+    """Recompute and forward the USAGE line. Only the newest one is replayed."""
+    t24, rate10 = usage_totals(time.time())
+    line = f"USAGE {t24} {rate10}"
+    with lock:
+        replay[:] = [l for l in replay if not l.startswith("USAGE ")]
+        replay.append(line)
+        del replay[:-40]
+    return t24, rate10, send(line)
+
+
+def usage_pump() -> None:
+    while True:
+        time.sleep(30)
+        if usage:
+            push_usage()  # rate decays to zero when reports stop
 
 
 def send(line: str) -> bool:
@@ -97,10 +163,23 @@ class Handler(BaseHTTPRequestHandler):
         if cmd not in VALID:
             self.send_response(404)
             self.end_headers()
-            self.wfile.write(b"commands: NEW/<id>/<title> RUN|DONE|ATTN|DROP/<id> "
-                             b"CLEAR IDLE WHITE CT/<mired> LVL/<0-254> PAIR SCAN\n")
+            self.wfile.write(b"commands: NEW/<id>/<title> RUN|DONE|ATTN|ERR|DROP/<id> "
+                             b"TOK/<id>/<cum> CLEAR IDLE WHITE CT/<mired> LVL/<0-254> PAIR SCAN\n")
             return
         line = cmd
+        if cmd == "TOK":
+            if len(parts) != 3 or not parts[2].isdigit():
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"usage: /TOK/<id>/<cumulative-token-count>\n")
+                return
+            tok_report(parts[1].upper(), int(parts[2]))
+            t24, rate10, ok = push_usage()
+            self.send_response(200 if ok else 503)
+            self.end_headers()
+            self.wfile.write(f"tracked; 24h={t24} tokens rate={rate10 / 10:.1f} t/s -> "
+                             f"{'serial' if ok else 'no serial device (queued for reconnect)'}\n".encode())
+            return
         if cmd in ("CT", "LVL"):
             if len(parts) != 2 or not parts[1].isdigit():
                 self.send_response(404)
@@ -144,6 +223,7 @@ def main() -> None:
         t.start()
     else:
         log.info("dry-run mode: commands are logged, not sent")
+    threading.Thread(target=usage_pump, daemon=True).start()
 
     host, _, port = args.http.partition(":")
     httpd = HTTPServer((host, int(port)), Handler)

@@ -103,6 +103,10 @@ static asl_session_t g_sessions[ASL_MAX_SESSIONS];
 static int           g_nsessions;
 static uint32_t      g_seq;
 
+/* Token telemetry for the header row, pushed by the daemon via USAGE. */
+static uint32_t g_tokens24;
+static uint16_t g_rate_x10;
+
 static asl_session_t *session_find(const char *id)
 {
     for (int i = 0; i < g_nsessions; i++) {
@@ -260,7 +264,8 @@ static void attention_flash(void)
  * locks internally). */
 static void render_screen(void)
 {
-    display_render(g_sessions, g_nsessions, g_bulb_bound, g_join_open);
+    display_render(g_sessions, g_nsessions, g_bulb_bound, g_join_open,
+                   g_tokens24, g_rate_x10);
 }
 
 /* Re-assert the bulb state from a timer context (safe with the lock). */
@@ -448,6 +453,15 @@ static void handle_line(char *line)
         g_nsessions = 0;
         bulb_apply();
         render_screen();
+    } else if (strcmp(cmd, "USAGE") == 0) {
+        char *a = next_tok(&rest), *b = next_tok(&rest);
+        long  t = a ? strtol(a, NULL, 10) : -1;
+        long  r = b ? strtol(b, NULL, 10) : -1;
+        if (t >= 0 && r >= 0) {
+            g_tokens24 = (uint32_t)t;
+            g_rate_x10 = (uint16_t)(r > 65535 ? 65535 : r);
+            render_screen();
+        }
     } else if (strcmp(cmd, "WHITE") == 0) {
         if (g_bulb_bound) {
             esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -485,7 +499,7 @@ static void handle_line(char *line)
         esp_zigbee_lock_release();
     } else if (strcmp(cmd, "HELP") == 0) {
         ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN|ERR <id> | DROP <id> | CLEAR "
-                       "| WHITE | CT<mired> | LVL<0-254> | PAIR | SCAN");
+                       "| USAGE <tok24h> <rate_x10> | WHITE | CT<mired> | LVL<0-254> | PAIR | SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);
     }

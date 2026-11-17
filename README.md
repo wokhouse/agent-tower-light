@@ -20,6 +20,9 @@ Zigbee status light for agent state. No cloud.
 - Live markers animate: the running row's marker spins (`| / - \`), the
   needs-you marker blinks (0.6 s on/off). A 300 ms firmware timer redraws
   only the 12x14 px marker cells, so the rest of the screen never repaints.
+- Header row (top-left, small font): all-session tokens for the last 24 h and
+  the current tokens/s, e.g. `24h 1.4M tok  41 t/s`. The daemon computes both
+  from per-session `TOK` reports and refreshes every 30 s.
 - A lightbulb icon sits in the screen's top-right corner: solid when the bulb is linked; crossed out and blinking while the network is pairing (until the bulb joins).
 
 ## Protocol (HTTP to the daemon, or one serial line per command at 115200)
@@ -31,6 +34,7 @@ Zigbee status light for agent state. No cloud.
 | `DONE <id>`         | Mark finished; row sinks below the working rows (newest first within done)              |
 | `ATTN <id>`         | Mark needs-you (green row); bulb flashes red for 1 s, returns to white                |
 | `ERR <id>`          | Mark error (red row); bulb holds solid red while any error row is live                |
+| `TOK <id> <cum>`    | Report a session's cumulative token count. The daemon tracks history, derives the 24 h all-session total and a sliding 2-minute tokens/s rate, and pushes `USAGE <tok24h> <rate_x10>` to the firmware |
 | `DROP <id>`         | Remove a row                                                                            |
 | `CLEAR` / `IDLE`    | Remove all rows; bulb off                                                              |
 | `CT <mired>`        | White baseline color temperature (140-600; default 370 = 2700 K)                        |

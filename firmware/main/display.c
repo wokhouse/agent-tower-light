@@ -348,7 +348,8 @@ static uint8_t state_color(agent_state_t st)
 }
 
 void display_render(const asl_session_t *sessions, int count,
-                    bool bulb_found, bool pairing_open)
+                    bool bulb_found, bool pairing_open,
+                    uint32_t tokens_24h, uint16_t rate_x10)
 {
     (void)pairing_open; // the lightbulb glyph is the only indicator by design
     if (!s_panel) {
@@ -362,6 +363,21 @@ void display_render(const asl_session_t *sessions, int count,
         s_rowcolor[y] = COL_WHITE;
     }
     draw_bulb(ICON_X, ICON_Y, bulb_found);
+
+    // Header row (top-left, 1x font): all-session tokens for the last 24 h
+    // and the current tokens/s. Values come from the daemon via USAGE.
+    {
+        char tok[12], hdr[40];
+        if (tokens_24h >= 1000000u) snprintf(tok, sizeof tok, "%.1fM", tokens_24h / 1000000.0);
+        else if (tokens_24h >= 1000u) snprintf(tok, sizeof tok, "%uK", (unsigned)(tokens_24h / 1000u));
+        else snprintf(tok, sizeof tok, "%u", (unsigned)tokens_24h);
+        if (tokens_24h == 0u && rate_x10 == 0u) {
+            snprintf(hdr, sizeof hdr, "tokens --");
+        } else {
+            snprintf(hdr, sizeof hdr, "24h %s tok  %u t/s", tok, (unsigned)(rate_x10 / 10u));
+        }
+        draw_text(6, 1, hdr, 1);
+    }
 
     s_anim_sessions = sessions; // stable storage owned by the caller (globals)
     s_anim_count    = count;

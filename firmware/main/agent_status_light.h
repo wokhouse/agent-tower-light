@@ -15,6 +15,9 @@
  *   RUN|DONE|ATTN|ERR <id> set a session's state (bare forms act on id "main")
  *   DROP <id>          remove a session
  *   CLEAR | IDLE       drop all sessions
+ *   USAGE <tokens_24h> <rate_x10> header row: all-session tokens for the
+ *                    last 24 h, and current tokens/s x10. The daemon
+ *                    derives both from per-session TOK reports.
  *   WHITE | CT <mired> | LVL <0-254>   lamp baseline
  *   PAIR | SCAN | HELP
  *

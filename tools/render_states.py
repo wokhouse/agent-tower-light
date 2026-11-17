@@ -115,9 +115,12 @@ class Screen:
                     for sx in range(ICON_SCALE):
                         self.fb_set(px + sx, py + sy, COL_WHITE)
 
-    def board(self, rows, linked, icon_visible=True, marker_override=None):
+    def board(self, rows, linked, icon_visible=True, marker_override=None,
+              usage="24h 1.4M tok 41 t/s"):
         if icon_visible:
             self.draw_bulb(linked)
+        if usage:
+            self.draw_text(6, 1, usage, 1, COL_WHITE)
         y = ROW_Y0
         for idx, (st, title) in enumerate(rows):
             if y + 7 * TEXT_SCALE > DISP_H:

@@ -22,9 +22,12 @@
 
 void display_init(void);
 
-// Redraw the session board: one line per session (finished first, then
-// needs-you, then running), plus a lightbulb icon crossed out when the bulb
-// is not linked. `sessions` must already be in display order (the firmware
-// keeps it sorted). Safe to call from any task (internally locked).
+// Redraw the session board: one line per session (error, needs-you, running,
+// finished, idle), a lightbulb icon crossed out when the bulb is not linked,
+// and a header row with all-session token totals. `sessions` must already be
+// in display order (the firmware keeps it sorted). tokens_24h / rate_x10
+// (tokens/s x 10) fill the header; 0/0 renders a placeholder.
+// Safe to call from any task (internally locked).
 void display_render(const asl_session_t *sessions, int count,
-                    bool bulb_found, bool pairing_open);
+                    bool bulb_found, bool pairing_open,
+                    uint32_t tokens_24h, uint16_t rate_x10);
