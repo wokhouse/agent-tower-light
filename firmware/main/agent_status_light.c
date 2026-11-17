@@ -46,33 +46,57 @@ static const char *TAG = "AGENT-LIGHT";
 #define SAT_FULL   254
 #define ALERT_MS   1000  /* attention flash hold, ms     */
 
-static uint16_t g_base_mireds = BASE_MIREDS;
-static uint8_t  g_base_level  = BASE_LEVEL;
-static uint8_t  g_alert_hue   = HUE_RED;
-static uint8_t  g_alert_sat   = SAT_FULL;
-static uint16_t g_alert_ms    = ALERT_MS;
+static volatile uint16_t g_base_mireds = BASE_MIREDS;
+static volatile uint8_t  g_base_level  = BASE_LEVEL;
+static volatile uint8_t  g_alert_hue   = HUE_RED;
+static volatile uint8_t  g_alert_sat   = SAT_FULL;
+static volatile uint16_t g_alert_ms    = ALERT_MS;
 
-/* Settings live in NVS namespace "asl" so they survive reboots and reflashes. */
+/* Settings live in NVS namespace "asl" so they survive reboots and reflashes.
+ * The zigbee lock is held nowhere around these globals: the serial task writes,
+ * esp_timer callbacks read. Every field is an aligned u8/u16 (single lbu/sh on
+ * RV32), each is range-checked on both paths, and a mixed old/new tuple across
+ * fields is harmless, so a lock would cost more than it buys. volatile keeps the
+ * same honest style as g_bulb_bound/g_join_open below. */
+typedef struct { uint16_t mireds, ms; uint8_t level, hue, sat; } cfg_t;
+static cfg_t g_last_saved = { .mireds = BASE_MIREDS, .ms = ALERT_MS,
+                              .level = BASE_LEVEL, .hue = HUE_RED, .sat = SAT_FULL };
+
 static void cfg_save(void)
 {
+    const cfg_t now = { .mireds = g_base_mireds, .level = g_base_level,
+                        .hue = g_alert_hue, .sat = g_alert_sat, .ms = g_alert_ms };
+    if (memcmp(&now, &g_last_saved, sizeof(now)) == 0) {
+        return; /* no-op saves (reconnect replays) never touch flash */
+    }
     nvs_handle_t h;
-    if (nvs_open("asl", NVS_READWRITE, &h) != ESP_OK) {
+    esp_err_t err = nvs_open("asl", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u16(h, "mireds", now.mireds);
+        if (err == ESP_OK) err = nvs_set_u8(h, "level", now.level);
+        if (err == ESP_OK) err = nvs_set_u8(h, "a_hue", now.hue);
+        if (err == ESP_OK) err = nvs_set_u8(h, "a_sat", now.sat);
+        if (err == ESP_OK) err = nvs_set_u16(h, "a_ms", now.ms);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Setting NOT persisted (%s); live until reboot", esp_err_to_name(err));
         return;
     }
-    nvs_set_u16(h, "mireds", g_base_mireds);
-    nvs_set_u8(h, "level", g_base_level);
-    nvs_set_u8(h, "a_hue", g_alert_hue);
-    nvs_set_u8(h, "a_sat", g_alert_sat);
-    nvs_set_u16(h, "a_ms", g_alert_ms);
-    nvs_commit(h);
-    nvs_close(h);
+    g_last_saved = now;
 }
 
 static void cfg_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open("asl", NVS_READONLY, &h) != ESP_OK) {
+    esp_err_t err = nvs_open("asl", NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
         return; // first boot: defaults stay
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not read settings (%s); using defaults", esp_err_to_name(err));
+        return;
     }
     uint16_t v;
     uint8_t  b;
@@ -82,6 +106,20 @@ static void cfg_load(void)
     if (nvs_get_u8(h, "a_sat", &b) == ESP_OK && b <= 254) g_alert_sat = b;
     if (nvs_get_u16(h, "a_ms", &v) == ESP_OK && v >= 100 && v <= 60000) g_alert_ms = v;
     nvs_close(h);
+    g_last_saved = (cfg_t){ .mireds = g_base_mireds, .level = g_base_level,
+                            .hue = g_alert_hue, .sat = g_alert_sat, .ms = g_alert_ms };
+}
+
+/* Parse a whole token as a decimal integer; -1 for anything else. Plain atoi()
+ * reads "red" as 0, which would silently set a valid-looking value. */
+static long parse_int(const char *tok)
+{
+    if (!tok) {
+        return -1;
+    }
+    char *end = NULL;
+    long  v   = strtol(tok, &end, 10);
+    return (end && *end == '\0') ? v : -1;
 }
 
 static volatile bool      g_bulb_bound = false;
@@ -118,7 +156,7 @@ static void send_white(uint16_t transition_ds)
     ezb_zcl_color_control_move_to_color_temperature_cmd_req(&cmd);
 }
 
-static void send_red(uint16_t transition_ds)
+static void send_alert(uint16_t transition_ds)
 {
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_t cmd = {
         .cmd_ctrl = { .dst_addr.addr_mode = EZB_ADDR_MODE_NONE, .src_ep = ASL_ENDPOINT_ID },
@@ -249,7 +287,7 @@ static void bulb_apply(void)
         send_off();
     } else if (any_error()) {
         send_on_base();
-        send_red(2); /* stay red while an error row is live */
+        send_alert(2); /* hold the alert color while an error row is live */
     } else {
         send_on_base();
         send_white(2);
@@ -269,7 +307,7 @@ static void red_restore_cb(void *arg)
     if (g_nsessions == 0) {
         send_off();
     } else if (any_error()) {
-        send_red(3); /* an error row is live: back to solid red, not white */
+        send_alert(3); /* an error row is live: back to the alert color, not white */
     } else {
         send_white(3); /* fade back over 0.3 s */
     }
@@ -290,7 +328,7 @@ static void attention_flash(void)
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
     send_on_base(); /* works from a cold (off) bulb too */
-    send_red(1);    /* fade to the alert color over 0.1 s */
+    send_alert(1);    /* fade to the alert color over 0.1 s */
     esp_zigbee_lock_release();
     esp_timer_stop(g_red_timer); /* ignore NOT_RUNNING; restarts the hold */
     esp_timer_start_once(g_red_timer, (uint64_t)g_alert_ms * 1000);
@@ -506,32 +544,35 @@ static void handle_line(char *line)
             esp_zigbee_lock_release();
         }
     } else if (strcmp(cmd, "CT") == 0) {
-        char *a = next_tok(&rest);
-        int   v = a ? atoi(a) : -1;
+        int v = (int)parse_int(next_tok(&rest));
         if (v >= 140 && v <= 600) {
             g_base_mireds = (uint16_t)v;
+            apply_deferred(0); /* bulb first, then the slower flash write */
             cfg_save();
-            apply_deferred(0);
             ESP_LOGI(TAG, "Baseline color temperature: %d mired (%d K)", v, 1000000 / v);
+        } else {
+            ESP_LOGW(TAG, "CT wants: <140-600 mired>");
         }
     } else if (strcmp(cmd, "LVL") == 0) {
-        char *a = next_tok(&rest);
-        int   v = a ? atoi(a) : -1;
+        int v = (int)parse_int(next_tok(&rest));
         if (v >= 0 && v <= 254) {
             g_base_level = (uint8_t)v;
-            cfg_save();
             apply_deferred(0);
+            cfg_save();
             ESP_LOGI(TAG, "Baseline level: %d/254", v);
+        } else {
+            ESP_LOGW(TAG, "LVL wants: <0-254>");
         }
     } else if (strcmp(cmd, "ALERT") == 0) {
         char *a = next_tok(&rest), *b = next_tok(&rest), *c = next_tok(&rest);
-        int   h  = a ? atoi(a) : -1, s = b ? atoi(b) : -1, ms = c ? atoi(c) : -1;
+        int h = (int)parse_int(a), s = (int)parse_int(b), ms = (int)parse_int(c);
         if (h >= 0 && h <= 254 && s >= 0 && s <= 254 && ms >= 100 && ms <= 60000) {
             g_alert_hue = (uint8_t)h;
             g_alert_sat = (uint8_t)s;
             g_alert_ms  = (uint16_t)ms;
+            apply_deferred(0); /* an error hold repaints now; no wait for the next event */
             cfg_save();
-            ESP_LOGI(TAG, "Alert: hue %d/254 sat %d/254 for %d ms (hue: 0 red, 42 orange, 85 green, 170 blue, 210 purple)",
+            ESP_LOGI(TAG, "Alert: hue %d/254 sat %d/254 for %d ms (hue: 0 red, 21 orange, 85 green, 170 blue, 210 purple)",
                      h, s, ms);
         } else {
             ESP_LOGW(TAG, "ALERT wants: <hue 0-254> <sat 0-254> <ms 100-60000>");

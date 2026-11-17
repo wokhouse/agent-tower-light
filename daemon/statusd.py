@@ -10,7 +10,7 @@ Usage:
   curl localhost:7788/NEW/dfs1/paper%20trading   # add a session with a title
   curl localhost:7788/RUN/dfs1                   # set a session's state
   curl localhost:7788/DONE/dfs1                  # finished: floats to top
-  curl localhost:7788/ATTN/dfs1                  # needs you: bulb flashes red
+  curl localhost:7788/ATTN/dfs1                  # needs you: bulb flashes the alert color
   curl localhost:7788/DROP/dfs1                  # remove a session
   curl localhost:7788/CLEAR                      # remove all sessions
   curl localhost:7788/RUN                        # bare form: acts on id "main"
@@ -18,6 +18,8 @@ Usage:
   curl localhost:7788/WHITE   # re-apply the white baseline
   curl localhost:7788/CT/370  # white baseline color temperature (mired; 370 = 2700K)
   curl localhost:7788/LVL/200 # white baseline brightness (0-254)
+  curl localhost:7788/ALERT/0/254/1000  # alert color + hold: hue/sat 0-254, ms 100-60000
+                                        # (hue: 0 red, 21 orange, 85 green, 170 blue, 210 purple)
   curl localhost:7788/PAIR    # open the Zigbee network for joining
   curl localhost:7788/SCAN    # re-run discovery/binding
   curl localhost:7788/TOK/dfs1/12345  # report session dfs1's CUMULATIVE token count
@@ -164,7 +166,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             self.wfile.write(b"commands: NEW/<id>/<title> RUN|DONE|ATTN|ERR|DROP/<id> "
-                             b"TOK/<id>/<cum> CLEAR IDLE WHITE CT/<mired> LVL/<0-254> PAIR SCAN\n")
+                             b"TOK/<id>/<cum> CLEAR IDLE WHITE CT/<mired> LVL/<0-254> "
+                             b"ALERT/<hue>/<sat>/<ms> PAIR SCAN\n")
             return
         line = cmd
         if cmd == "TOK":
@@ -186,14 +189,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"usage: /CT/<140-600 mired> or /LVL/<0-254>\n")
                 return
-            line = f"{cmd} {int(parts[1])}"
+            v = int(parts[1])  # normalize: isdigit() accepts non-ASCII digits; the firmware must see ASCII
+            if (cmd == "CT" and not 140 <= v <= 600) or (cmd == "LVL" and not v <= 254):
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"usage: /CT/<140-600 mired> or /LVL/<0-254>\n")
+                return
+            line = f"{cmd} {v}"
         elif cmd == "ALERT":
+            usage = (b"usage: /ALERT/<hue 0-254>/<sat 0-254>/<ms 100-60000>  "
+                     b"(hue: 0 red, 21 orange, 85 green, 170 blue, 210 purple)\n")
             if len(parts) != 4 or not all(p.isdigit() for p in parts[1:]):
                 self.send_response(404)
                 self.end_headers()
-                self.wfile.write(b"usage: /ALERT/<hue 0-254>/<sat 0-254>/<ms 100-60000>  (hue: 0 red, 42 orange, 85 green, 170 blue, 210 purple)\n")
+                self.wfile.write(usage)
                 return
-            line = "ALERT " + " ".join(parts[1:])
+            h, s, ms = (int(p) for p in parts[1:])  # normalize away any non-ASCII digits
+            if not (h <= 254 and s <= 254 and 100 <= ms <= 60000):
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(usage)
+                return
+            line = f"ALERT {h} {s} {ms}"
         elif cmd == "NEW":
             if len(parts) < 3:
                 self.send_response(404)
@@ -234,7 +251,8 @@ def main() -> None:
 
     host, _, port = args.http.partition(":")
     httpd = HTTPServer((host, int(port)), Handler)
-    log.info("HTTP on http://%s:%s  (GET /RUN /DONE /ATTN /IDLE /WHITE /CT/<n> /LVL/<n> /PAIR /SCAN)", host, port)
+    log.info("HTTP on http://%s:%s  (GET /RUN /DONE /ATTN /IDLE /WHITE /CT/<n> /LVL/<n> "
+             "/ALERT/<hue>/<sat>/<ms> /PAIR /SCAN)", host, port)
     httpd.serve_forever()
 
 

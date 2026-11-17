@@ -21,7 +21,7 @@
  *   WHITE | CT <mired> | LVL <0-254>   lamp baseline
  *   ALERT <hue 0-254> <sat 0-254> <ms 100-60000>
  *                    alert color and hold time (flash + error hold).
- *                    hue: 0 red, 42 orange, 85 green, 170 blue, 210 purple.
+ *                    hue: 0 red, 21 orange, 85 green, 170 blue, 210 purple.
  *                    CT/LVL/ALERT settings persist in NVS ("asl").
  *   PAIR | SCAN | HELP
  *

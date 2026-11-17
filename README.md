@@ -29,27 +29,29 @@ Zigbee status light for agent state. No cloud.
 
 | Command             | Effect                                                                                |
 |---------------------|---------------------------------------------------------------------------------------|
-| `NEW <id> <title>`  | Add or update a session row (title max 32 chars, ASCII printable)                       |
+| `NEW <id> <title>`  | Add or update a session row (title up to 32 chars; non-ASCII may not render)            |
 | `RUN <id>`          | Mark running; bulb holds the white baseline                                             |
 | `DONE <id>`         | Mark finished; row sinks below the working rows (newest first within done)              |
-| `ATTN <id>`         | Mark needs-you (green row); bulb flashes red for 1 s, returns to white                |
-| `ERR <id>`          | Mark error (red row); bulb holds solid red while any error row is live                |
+| `ATTN <id>`         | Mark needs-you (green row); bulb flashes the alert color (default red) for the hold time, returns to white |
+| `ERR <id>`          | Mark error (red row); bulb holds the alert color solid while any error row is live     |
 | `TOK <id> <cum>`    | Report a session's cumulative token count. The daemon tracks history, derives the 24 h all-session total and a sliding 2-minute tokens/s rate, and pushes `USAGE <tok24h> <rate_x10>` to the firmware |
 | `DROP <id>`         | Remove a row                                                                            |
 | `CLEAR` / `IDLE`    | Remove all rows; bulb off                                                              |
 | `CT <mired>`        | White baseline color temperature (140-600; default 370 = 2700 K)                        |
 | `LVL <0-254>`       | White baseline brightness (default 200, ~78%)                                           |
-| `ALERT <hue> <sat> <ms>` | Alert color and hold time: hue/sat 0-254, hold 100-60000 ms. Hue cheat sheet: 0 red, 42 orange, 85 green, 170 blue, 210 purple |
+| `ALERT <hue> <sat> <ms>` | Alert color and hold time: hue/sat 0-254, hold 100-60000 ms. An accepted `ALERT` repaints the bulb at once (an error hold included). Hue cheat sheet: 0 red, 21 orange, 85 green, 170 blue, 210 purple |
 | `WHITE`             | Re-apply the white baseline immediately                                                 |
 | `PAIR`              | Open the Zigbee network for joining (180 s)                                             |
 | `SCAN`              | Re-run bulb discovery + binding                                                         |
 
 `CT`, `LVL`, and `ALERT` are stored in the ESP's NVS (namespace `asl`). Your settings
-come back after a reboot or a reflash; only a factory reset of NVS restores the defaults.
+come back after a reboot or a reflash; erasing the flash (`idf.py erase-flash`) restores
+the defaults. Values outside the documented ranges are rejected: the daemon answers a
+usage error over HTTP, and a raw serial line gets a firmware warning and changes nothing.
 
-A bare `RUN`/`DONE`/`ATTN` (no id) acts on the legacy session id `main`. The
-firmware keeps up to 12 sessions. The daemon replays recent commands after a
-serial reconnect, so a firmware reboot is undone automatically.
+A bare `RUN`/`DONE`/`ATTN` (no id) acts on the legacy session id `MAIN` (ids are
+upper-cased). The firmware keeps up to 12 sessions. The daemon replays recent
+commands after a serial reconnect, so a firmware reboot is undone automatically.
 
 The firmware is a Zigbee coordinator: it forms a network, opens it for joining,
 finds the first device with On/Off + Level + ColorControl clusters, binds those
