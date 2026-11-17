@@ -115,11 +115,13 @@ static asl_session_t *session_find(const char *id)
 
 static int session_rank(const asl_session_t *s)
 {
+    /* needs-you at the top, working in the middle, idle at the bottom;
+     * errors sit above needs-you, finished below working. */
     switch (s->st) {
-    case ST_DONE: return 0;
-    case ST_ERR:  return 1;
-    case ST_ATTN: return 2;
-    case ST_RUN:  return 3;
+    case ST_ERR:  return 0;
+    case ST_ATTN: return 1;
+    case ST_RUN:  return 2;
+    case ST_DONE: return 3;
     default:      return 4; /* idle at the bottom */
     }
 }
@@ -136,7 +138,7 @@ static void sessions_sort(void)
             bool mov;
             if (rj != rk) {
                 mov = rj > rk;
-            } else if (rk == 0) {
+            } else if (key.st == ST_DONE) {
                 mov = g_sessions[j].seq < key.seq; /* finished: newest first */
             } else {
                 mov = g_sessions[j].seq > key.seq; /* others: stable order  */

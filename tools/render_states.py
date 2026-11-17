@@ -144,12 +144,12 @@ class Screen:
                 + chunk(b"IEND", b""))
 
 
-# Demo content; order mirrors the firmware sort (done, err, attn, run, idle).
+# Demo content; order mirrors the firmware sort (err, attn, run, done, idle).
 ROWS = [
-    ("done", "verify claim 61.27"),
     ("err", "dfs-model build failed"),
     ("attn", "approve the entry"),
     ("run", "weekly slate scan"),
+    ("done", "verify claim 61.27"),
     ("idle", "main"),
 ]
 
