@@ -76,5 +76,7 @@ idf.py -p /dev/ttyACM0 flash monitor   # port may be /dev/ttyUSB0; watch idf.py 
 ## Hardware notes
 
 - Board: Waveshare ESP32-C6-LCD-1.47 (ESP32-C6, 802.15.4 radio on-chip). The console (and the serial protocol) uses the board's USB-serial path; if you see no console output, set `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` instead.
-- Bulb: innr A19 RGB (Zigbee 3.0). Pair: power-cycle the bulb 5x until it blinks, then it joins the open network; firmware binds it automatically. IKEA bulbs must be old TRÅDFRI (Zigbee), not the 2025+ Matter-over-Thread line.
+- Bulb (ordered 2026-11-17, Amazon): ngnsky Zigbee E12 candle RGB+CCT, 2000-6500 K, ASIN B0DFTPG362, $18.99. Unbranded and unverified against this firmware: it must expose On/Off + Level + ColorControl on the bound endpoint for `SCAN` to take it. If hue/sat alerts do not land, the bulb likely splits color into a second endpoint — it is returnable until 2027-01-31, so test on arrival. Fallback: innr A19 RGB (Zigbee 3.0), confirmed-compatible class. IKEA bulbs must be old TRÅDFRI (Zigbee), not the 2025+ Matter-over-Thread line.
+- Pair (any bulb): power-cycle the bulb 5x until it blinks, then it joins the open network; firmware binds it automatically.
+- Board (ordered 2026-11-17, Amazon): Waveshare ESP32-C6-LCD-1.47, ASIN B0DKHXD9MV, $19.19.
 - LCD pins (this board, from the Waveshare schematic): SCLK=7 MOSI=6 CS=14 DC=15 RST=21 backlight=22. If it comes up mirrored or color-inverted, the knobs are the `esp_lcd_panel_swap_xy`/`mirror`/`invert_color` calls in `display_init()`.
