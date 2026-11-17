@@ -200,7 +200,7 @@ static void palette(agent_state_t s, uint16_t *fg, uint16_t *bg)
     switch (s) {
     case ST_RUN:  *fg = rgb565(0, 255, 255);   *bg = rgb565(0, 20, 26);   break;
     case ST_DONE: *fg = rgb565(0, 255, 120);   *bg = rgb565(0, 18, 0);    break;
-    case ST_ATTN: *fg = rgb565(255, 176, 0);   *bg = rgb565(26, 16, 0);   break;
+    case ST_ATTN: *fg = rgb565(255, 60, 40);   *bg = rgb565(30, 0, 0);    break;
     case ST_IDLE:
     default:         *fg = rgb565(120, 120, 120); *bg = rgb565(0, 0, 0);     break;
     }

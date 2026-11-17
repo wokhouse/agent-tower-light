@@ -37,18 +37,22 @@
 static const char *TAG = "AGENT-LIGHT";
 
 /* ZCL hue is 0..254 over 0..360 degrees. */
-#define HUE_CYAN   127 /* 180 deg: the agent is working */
-#define HUE_GREEN  85  /* 120 deg: the run is finished  */
-#define HUE_AMBER  21  /*  30 deg: needs attention      */
+/* Baseline lamp: fixed white the bulb holds whenever no agent needs attention.
+ * Tune with the CT / LVL serial commands; defaults live here. */
+#define BASE_MIREDS 370  /* 2700 K warm white            */
+#define BASE_LEVEL  200  /* ZCL 0..254 (~78% brightness) */
+#define HUE_RED    0     /* attention flash              */
 #define SAT_FULL   254
+
+static uint16_t g_base_mireds = BASE_MIREDS;
+static uint8_t  g_base_level  = BASE_LEVEL;
 
 static volatile agent_state_t g_state       = ST_IDLE;
 static volatile bool          g_bulb_bound  = false;
 static volatile bool          g_join_open   = false;
-static bool                   g_blink_level = false;
-static esp_timer_handle_t     g_blink_timer = NULL;
 static esp_timer_handle_t     g_retry_timer = NULL;
 static esp_timer_handle_t     g_apply_timer = NULL;
+static esp_timer_handle_t     g_red_timer   = NULL;
 
 /* ---------- ZCL command senders (call with the zigbee lock held) ---------- */
 
@@ -60,20 +64,29 @@ static void send_off(void)
     ezb_zcl_on_off_off_cmd_req(&cmd);
 }
 
-static void send_on_full(void)
+static void send_on_base(void)
 {
     ezb_zcl_level_move_to_level_with_on_off_cmd_t cmd = {
         .cmd_ctrl = { .dst_addr.addr_mode = EZB_ADDR_MODE_NONE, .src_ep = ASL_ENDPOINT_ID },
-        .payload  = { .level = 0xFE, .transition_time = 0 },
+        .payload  = { .level = g_base_level, .transition_time = 0 },
     };
     ezb_zcl_level_move_to_level_with_on_off_cmd_req(&cmd);
 }
 
-static void send_hue(uint8_t hue)
+static void send_white(uint16_t transition_ds)
+{
+    ezb_zcl_color_control_move_to_color_temperature_cmd_t cmd = {
+        .cmd_ctrl = { .dst_addr.addr_mode = EZB_ADDR_MODE_NONE, .src_ep = ASL_ENDPOINT_ID },
+        .payload  = { .color_temperature_mireds = g_base_mireds, .transition_time = transition_ds },
+    };
+    ezb_zcl_color_control_move_to_color_temperature_cmd_req(&cmd);
+}
+
+static void send_red(uint16_t transition_ds)
 {
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_t cmd = {
         .cmd_ctrl = { .dst_addr.addr_mode = EZB_ADDR_MODE_NONE, .src_ep = ASL_ENDPOINT_ID },
-        .payload  = { .hue = hue, .saturation = SAT_FULL, .transition_time = 2 },
+        .payload  = { .hue = HUE_RED, .saturation = SAT_FULL, .transition_time = transition_ds },
     };
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_req(&cmd);
 }
@@ -92,20 +105,49 @@ static void apply_state(agent_state_t st)
         send_off();
         break;
     case ST_RUN:
-        send_on_full();
-        send_hue(HUE_CYAN);
-        break;
     case ST_DONE:
-        send_on_full();
-        send_hue(HUE_GREEN);
-        break;
     case ST_ATTN:
-        send_on_full();
-        send_hue(HUE_AMBER);
+    default:
+        /* The lamp baseline: on, set level, set white. ATTN adds a red flash
+         * on top (attention_flash), then lands back here. */
+        send_on_base();
+        send_white(2);
         break;
     }
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "Applied state %d to bulb", (int)st);
+}
+
+/* ---------------- Attention flash: red for 1 s, then back to white --------- */
+
+static void red_restore_cb(void *arg)
+{
+    (void)arg;
+    if (!g_bulb_bound) {
+        return;
+    }
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    send_white(3); /* fade back over 0.3 s */
+    esp_zigbee_lock_release();
+}
+
+static void attention_flash(void)
+{
+    if (!g_bulb_bound) {
+        return;
+    }
+    if (g_red_timer == NULL) {
+        const esp_timer_create_args_t args = { .callback = red_restore_cb, .name = "red" };
+        if (esp_timer_create(&args, &g_red_timer) != ESP_OK) {
+            g_red_timer = NULL;
+            return;
+        }
+    }
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    send_red(1); /* fade to red over 0.1 s */
+    esp_zigbee_lock_release();
+    esp_timer_stop(g_red_timer); /* ignore NOT_RUNNING; restarts the 1 s hold */
+    esp_timer_start_once(g_red_timer, 1000 * 1000);
 }
 
 /* Repaint the LCD from current globals. Safe from any task (display_render
@@ -113,44 +155,6 @@ static void apply_state(agent_state_t st)
 static void render_screen(void)
 {
     display_render(g_state, NULL, g_bulb_bound, g_join_open);
-}
-
-/* ---------------- ATTN blink: on/off toggle every 800 ms ------------------- */
-
-static void blink_cb(void *arg)
-{
-    (void)arg;
-    if (!g_bulb_bound || g_state != ST_ATTN) {
-        return;
-    }
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (g_blink_level) {
-        send_off();
-    } else {
-        send_on_full();
-    }
-    g_blink_level = !g_blink_level;
-    esp_zigbee_lock_release();
-}
-
-static void blink_start(void)
-{
-    if (g_blink_timer == NULL) {
-        const esp_timer_create_args_t args = { .callback = blink_cb, .name = "blink" };
-        if (esp_timer_create(&args, &g_blink_timer) != ESP_OK) {
-            g_blink_timer = NULL;
-            return;
-        }
-    }
-    g_blink_level = true; /* next blink sends Off, so the visible edge is a gap */
-    esp_timer_start_periodic(g_blink_timer, 800 * 1000);
-}
-
-static void blink_stop(void)
-{
-    if (g_blink_timer != NULL) {
-        esp_timer_stop(g_blink_timer);
-    }
 }
 
 /* Apply the current state from a timer context (safe with the lock). */
@@ -210,9 +214,6 @@ static void zdo_bind_bulb(uint16_t dst_short_addr, uint8_t dst_ep)
 
     g_bulb_bound = true;
     apply_deferred(1000 * 1000); /* let the binds land, then show current state */
-    if (g_state == ST_ATTN) {
-        blink_start();
-    }
     render_screen();
 }
 
@@ -266,10 +267,11 @@ static void set_state(agent_state_t st)
 {
     g_state = st;
     if (st == ST_ATTN) {
-        blink_start();
-        apply_state(st); /* set amber immediately; blink adds the gaps */
+        attention_flash(); /* red 1 s, then apply_state's baseline via the timer */
+        if (!g_bulb_bound) {
+            apply_state(st);
+        }
     } else {
-        blink_stop();
         apply_state(st);
     }
     render_screen();
@@ -277,17 +279,13 @@ static void set_state(agent_state_t st)
 
 static void handle_line(char *line)
 {
-    /* trim whitespace, uppercase */
-    char cmd[16];
-    int  n = 0;
-    while (*line && n < (int)sizeof(cmd) - 1) {
-        if (!isspace((unsigned char)*line)) {
-            cmd[n++] = (char)toupper((unsigned char)*line);
-        }
-        line++;
+    /* uppercase in place, then split an optional trailing integer argument */
+    for (char *p = line; *p; p++) {
+        *p = (char)toupper((unsigned char)*p);
     }
-    cmd[n] = '\0';
-    if (n == 0) {
+    char cmd[16] = {0};
+    int  arg     = -1;
+    if (sscanf(line, "%15s %d", cmd, &arg) < 1 || cmd[0] == '\0') {
         return;
     }
     if (strcmp(cmd, "RUN") == 0) {
@@ -298,6 +296,16 @@ static void handle_line(char *line)
         set_state(ST_ATTN);
     } else if (strcmp(cmd, "IDLE") == 0) {
         set_state(ST_IDLE);
+    } else if (strcmp(cmd, "WHITE") == 0) {
+        apply_deferred(0);
+    } else if (strcmp(cmd, "CT") == 0 && arg >= 140 && arg <= 600) {
+        g_base_mireds = (uint16_t)arg;
+        apply_deferred(0);
+        ESP_LOGI(TAG, "Baseline color temperature: %d mired (%d K)", arg, 1000000 / arg);
+    } else if (strcmp(cmd, "LVL") == 0 && arg >= 0 && arg <= 254) {
+        g_base_level = (uint8_t)arg;
+        apply_deferred(0);
+        ESP_LOGI(TAG, "Baseline level: %d/254", arg);
     } else if (strcmp(cmd, "PAIR") == 0) {
         esp_zigbee_lock_acquire(portMAX_DELAY);
         ezb_bdb_open_network(180);
@@ -311,7 +319,7 @@ static void handle_line(char *line)
         zdo_find_bulb();
         esp_zigbee_lock_release();
     } else if (strcmp(cmd, "HELP") == 0) {
-        ESP_LOGI(TAG, "Commands: RUN DONE ATTN IDLE PAIR SCAN");
+        ESP_LOGI(TAG, "Commands: RUN DONE ATTN IDLE WHITE CT<mired> LVL<0-254> PAIR SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);
     }

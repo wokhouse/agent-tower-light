@@ -8,14 +8,16 @@ Zigbee status light for agent state. No cloud.
 
 ## Protocol (HTTP to the daemon, or one serial line per command at 115200)
 
-| Command    | Bulb behavior                                  |
-|------------|------------------------------------------------|
-| `RUN`      | on, full brightness, cyan                      |
-| `DONE`     | on, full brightness, green                     |
-| `ATTN`     | on, amber, on/off blink every 800 ms           |
-| `IDLE`     | off                                            |
-| `PAIR`     | open the Zigbee network for joining (180 s)    |
-| `SCAN`     | re-run bulb discovery + binding                |
+| Command        | Bulb behavior                                                                        |
+|----------------|--------------------------------------------------------------------------------------|
+| `CT <mired>`   | Set the white baseline color temperature (140-600; default 370 = 2700 K)              |
+| `LVL <0-254>`  | Set the white baseline brightness (default 200, ~78%)                                 |
+| `WHITE`        | Re-apply the white baseline immediately                                               |
+| `RUN` / `DONE` | Bulb holds the white baseline; screen shows RUNNING / DONE                            |
+| `ATTN`         | Bulb flashes red for 1 second, returns to white; screen shows NEEDS YOU in red        |
+| `IDLE`         | Off                                                                                  |
+| `PAIR`         | open the Zigbee network for joining (180 s)                                           |
+| `SCAN`         | re-run bulb discovery + binding                                                       |
 
 The firmware is a Zigbee coordinator: it forms a network, opens it for joining,
 finds the first device with On/Off + Level + ColorControl clusters, binds those
