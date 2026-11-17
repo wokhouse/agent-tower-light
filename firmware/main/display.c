@@ -12,6 +12,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "display.h"
 #include "font5x7.h"
@@ -86,12 +87,6 @@ static void draw_text(int x, int y, const char *s, int scale, uint16_t fg, uint1
             break;
         }
     }
-}
-
-static void draw_text_centered(int y, const char *s, int scale, uint16_t fg, uint16_t bg)
-{
-    int w = (int)strlen(s) * 6 * scale - scale;
-    draw_text((DISP_W - w) / 2, y, s, scale, fg, bg);
 }
 
 // ---------------------------------------------------------------- push to LCD
@@ -184,50 +179,141 @@ void display_init(void)
 
 // ---------------------------------------------------------------- screen
 
-static const char *state_title(agent_state_t s)
+// One status board: a line per agent session, sorted by the caller so
+// finished sessions float to the top. Top-right lightbulb glyph: solid when
+// the bulb is linked, crossed out when it is not. No other chrome.
+
+static const char *BULB_GLYPH[] = {
+    "..#####..",
+    ".#.....#.",
+    "#.......#",
+    "#.......#",
+    "#.......#",
+    ".#.....#.",
+    "..#####..",
+    "...#.#...",
+    "...###...",
+    "....#....",
+};
+#define BULB_W 9
+#define BULB_H 10
+#define ICON_X (DISP_W - BULB_W - 6)
+#define ICON_Y 3
+// Icon region incl. the cross-out overhang; kept clear of the first list row.
+#define ICON_RX (ICON_X - 4)
+#define ICON_RY (ICON_Y - 2)
+#define ICON_RW (BULB_W + 8)
+#define ICON_RH (BULB_H + 8)
+
+static esp_timer_handle_t s_blink_timer;
+static bool               s_icon_visible = true;
+
+static void draw_bulb(int x, int y, bool linked)
 {
-    switch (s) {
-    case ST_RUN:  return "RUNNING";
-    case ST_DONE: return "DONE";
-    case ST_ATTN: return "NEEDS YOU";
-    case ST_IDLE:
-    default:         return "IDLE";
+    for (int r = 0; r < BULB_H; r++) {
+        for (int c = 0; c < BULB_W; c++) {
+            if (BULB_GLYPH[r][c] == '#') {
+                fb_set(x + c, y + r, true);
+            }
+        }
+    }
+    if (!linked) { // cross it out: a 2px diagonal across the bulb
+        for (int i = -2; i <= BULB_W + 1; i++) {
+            int px = x + i;
+            int py = y + BULB_H + 1 - i;
+            fb_set(px, py, true);
+            fb_set(px + 1, py, true);
+        }
     }
 }
 
-static void palette(agent_state_t s, uint16_t *fg, uint16_t *bg)
+// Push only a rectangle of the framebuffer (used for the blinking icon).
+static void push_region(int x, int y, int w, int h)
 {
-    switch (s) {
-    case ST_RUN:  *fg = rgb565(0, 255, 255);   *bg = rgb565(0, 20, 26);   break;
-    case ST_DONE: *fg = rgb565(0, 255, 120);   *bg = rgb565(0, 18, 0);    break;
-    case ST_ATTN: *fg = rgb565(255, 60, 40);   *bg = rgb565(30, 0, 0);    break;
-    case ST_IDLE:
-    default:         *fg = rgb565(120, 120, 120); *bg = rgb565(0, 0, 0);     break;
+    uint16_t row[DISP_W];
+    for (int yy = 0; yy < h; yy++) {
+        int py = y + yy;
+        if (py < 0 || py >= DISP_H) {
+            continue;
+        }
+        for (int i = 0; i < w; i++) {
+            int px = x + i;
+            bool on = px >= 0 && px < DISP_W && (s_fb[py][px >> 3] & (uint8_t)(1u << (px & 7)));
+            row[i] = on ? s_fg_color : s_bg_color;
+        }
+        esp_lcd_panel_draw_bitmap(s_panel, x, py, x + w, py + 1, row);
     }
 }
 
-void display_render(agent_state_t state, const char *detail,
+// Toggle the lightbulb glyph while no bulb is linked. Only its own region is
+// redrawn: the session list stays painted underneath.
+static void blink_cb(void *arg)
+{
+    (void)arg;
+    if (!s_panel) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_icon_visible = !s_icon_visible;
+    for (int y = ICON_RY; y < ICON_RY + ICON_RH; y++) {
+        for (int x = ICON_RX; x < ICON_RX + ICON_RW; x++) {
+            fb_set(x, y, false);
+        }
+    }
+    if (s_icon_visible) {
+        draw_bulb(ICON_X, ICON_Y, false); // never linked while blinking
+    }
+    push_region(ICON_RX, ICON_RY, ICON_RW, ICON_RH);
+    xSemaphoreGive(s_lock);
+}
+
+void display_render(const asl_session_t *sessions, int count,
                     bool bulb_found, bool pairing_open)
 {
+    (void)pairing_open; // the lightbulb glyph is the only indicator by design
     if (!s_panel) {
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
-    palette(state, &s_fg_color, &s_bg_color);
+    s_fg_color = rgb565(235, 235, 235);
+    s_bg_color = rgb565(0, 0, 0);
     fb_clear(false);
 
-    draw_text_centered(10, state_title(state), 3, s_fg_color, s_bg_color);
+    draw_bulb(DISP_W - BULB_W - 6, 3, bulb_found);
 
-    if (detail && *detail) {
-        draw_text_centered(50, detail, 2, s_fg_color, s_bg_color);
+    int y = 18; // clear of the bulb glyph
+    for (int i = 0; i < count && i < ASL_MAX_SESSIONS && y + 7 < DISP_H; i++) {
+        char row[40];
+        char marker = sessions[i].st == ST_DONE   ? '+'
+                      : sessions[i].st == ST_ATTN ? '!'
+                                                  : '>';
+        snprintf(row, sizeof(row), "%c %s", marker,
+                 sessions[i].title[0] ? sessions[i].title : sessions[i].id);
+        draw_text(6, y, row, 1, s_fg_color, s_bg_color);
+        y += 9;
     }
 
-    char footer[64];
-    snprintf(footer, sizeof(footer), "bulb %s   join %s",
-             bulb_found ? "linked" : "none", pairing_open ? "open" : "closed");
-    draw_text(8, DISP_H - 18, footer, 1, s_fg_color, s_bg_color);
-
     push_fb();
+
+    // No bulb linked: blink the icon while the network is open / discovery
+    // retries — that is the pairing indicator now. Only the icon region is
+    // re-pushed, not the whole screen.
+    s_icon_visible = true;
+    if (!bulb_found) {
+        if (s_blink_timer == NULL) {
+            const esp_timer_create_args_t args = { .callback = blink_cb, .name = "blink" };
+            if (esp_timer_create(&args, &s_blink_timer) != ESP_OK) {
+                s_blink_timer = NULL;
+            }
+        }
+        if (s_blink_timer != NULL) {
+            esp_timer_stop(s_blink_timer); /* ignore NOT_RUNNING */
+            esp_timer_start_periodic(s_blink_timer, 800 * 1000);
+        }
+    } else if (s_blink_timer != NULL) {
+        esp_timer_stop(s_blink_timer);
+    }
+
     xSemaphoreGive(s_lock);
 }

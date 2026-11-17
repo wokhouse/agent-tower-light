@@ -10,7 +10,14 @@
 #define ASL_MANUFACTURER_NAME "\x09" "JADEFUNG"
 #define ASL_MODEL_IDENTIFIER  "\x12" "agent-status-light"
 
-/* Serial protocol (line per command): RUN DONE ATTN IDLE SCAN PAIR HELP */
+/* Serial protocol (one line per command):
+ *   NEW <id> <title>   add/rename a session, state = running
+ *   RUN|DONE|ATTN <id> set a session's state (bare forms act on id "main")
+ *   DROP <id>          remove a session
+ *   CLEAR | IDLE       drop all sessions
+ *   WHITE | CT <mired> | LVL <0-254>   lamp baseline
+ *   PAIR | SCAN | HELP
+ */
 
 /* The agent state the light mirrors. Shared with display.c. */
 typedef enum {
@@ -19,3 +26,15 @@ typedef enum {
     ST_DONE,
     ST_ATTN,
 } agent_state_t;
+
+/* One tracked agent session. Shared with display.c. */
+#define ASL_MAX_SESSIONS 12
+#define ASL_ID_LEN       8
+#define ASL_TITLE_LEN    32
+
+typedef struct {
+    char          id[ASL_ID_LEN + 1];
+    char          title[ASL_TITLE_LEN + 1];
+    agent_state_t st;
+    uint32_t      seq; /* bumped on every state change; the sort key */
+} asl_session_t;

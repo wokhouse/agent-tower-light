@@ -22,7 +22,9 @@
 
 void display_init(void);
 
-// Redraw the whole screen. Safe to call from any task (internally locked).
-// `detail` may be NULL.
-void display_render(agent_state_t state, const char *detail,
+// Redraw the session board: one line per session (finished first, then
+// needs-you, then running), plus a lightbulb icon crossed out when the bulb
+// is not linked. `sessions` must already be in display order (the firmware
+// keeps it sorted). Safe to call from any task (internally locked).
+void display_render(const asl_session_t *sessions, int count,
                     bool bulb_found, bool pairing_open);

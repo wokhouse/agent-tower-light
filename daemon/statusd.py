@@ -7,9 +7,13 @@ is the source of truth for what a state means; this daemon just forwards.
 
 Usage:
   python3 statusd.py --port /dev/ttyACM0            # flash port on the C6
-  curl localhost:7788/RUN
-  curl localhost:7788/DONE
-  curl localhost:7788/ATTN
+  curl localhost:7788/NEW/dfs1/paper%20trading   # add a session with a title
+  curl localhost:7788/RUN/dfs1                   # set a session's state
+  curl localhost:7788/DONE/dfs1                  # finished: floats to top
+  curl localhost:7788/ATTN/dfs1                  # needs you: bulb flashes red
+  curl localhost:7788/DROP/dfs1                  # remove a session
+  curl localhost:7788/CLEAR                      # remove all sessions
+  curl localhost:7788/RUN                        # bare form: acts on id "main"
   curl localhost:7788/IDLE
   curl localhost:7788/WHITE   # re-apply the white baseline
   curl localhost:7788/CT/370  # white baseline color temperature (mired; 370 = 2700K)
@@ -27,12 +31,14 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
+from urllib.parse import unquote
 
-VALID = {"RUN", "DONE", "ATTN", "IDLE", "WHITE", "CT", "LVL", "PAIR", "SCAN", "HELP"}
+VALID = {"NEW", "RUN", "DONE", "ATTN", "DROP", "CLEAR", "IDLE",
+         "WHITE", "CT", "LVL", "PAIR", "SCAN", "HELP"}
 
 log = logging.getLogger("statusd")
 
-state: dict[str, str] = {"current": "IDLE"}  # last state the device should show
+replay: list[str] = []  # state-carrying lines, in order; re-sent after a reconnect
 lock = threading.Lock()
 ser: dict[str, Any] = {"port": None}
 
@@ -55,6 +61,14 @@ def send(line: str) -> bool:
             return False
 
 
+def remember(line: str) -> None:
+    """Track the command so a firmware reboot can be undone after reconnect."""
+    if line.split(" ", 1)[0] in ("NEW", "RUN", "DONE", "ATTN", "DROP", "CLEAR", "IDLE", "CT", "LVL"):
+        with lock:
+            replay.append(line)
+            del replay[:-40]  # bounded history
+
+
 def serial_loop(port: str) -> None:
     import serial  # lazy: allow --dry-run without pyserial
 
@@ -65,9 +79,9 @@ def serial_loop(port: str) -> None:
                 log.info("opened %s", port)
                 time.sleep(2)  # let the firmware finish booting after DTR reset
                 with lock:
-                    cur = state["current"]
-                if cur != "IDLE":
-                    send(cur)  # restore the light after a reconnect
+                    lines = list(replay)
+                for line in lines:
+                    send(line)  # restore the board and baseline after a reconnect
             except Exception as e:
                 log.warning("cannot open %s: %s (retry in 5 s)", port, e)
                 time.sleep(5)
@@ -77,8 +91,15 @@ def serial_loop(port: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        parts = [p for p in self.path.strip("/").upper().split("/") if p]
-        cmd = parts[0] if parts else ""
+        # keep session titles as typed; only command words are upper-case
+        parts = [unquote(p) for p in self.path.strip("/").split("/") if p]
+        cmd = parts[0].upper() if parts else ""
+        if cmd not in VALID:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"commands: NEW/<id>/<title> RUN|DONE|ATTN|DROP/<id> "
+                             b"CLEAR IDLE WHITE CT/<mired> LVL/<0-254> PAIR SCAN\n")
+            return
         line = cmd
         if cmd in ("CT", "LVL"):
             if len(parts) != 2 or not parts[1].isdigit():
@@ -87,15 +108,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"usage: /CT/<140-600 mired> or /LVL/<0-254>\n")
                 return
             line = f"{cmd} {int(parts[1])}"
-        if cmd not in VALID:
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(b"commands: RUN DONE ATTN IDLE WHITE CT/<mired> LVL/<0-254> PAIR SCAN\n")
-            return
-        if cmd in VALID - {"PAIR", "SCAN", "CT", "LVL"}:
-            state["current"] = cmd
+        elif cmd == "NEW":
+            if len(parts) < 3:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(b"usage: /NEW/<id>/<title words>\n")
+                return
+            line = f"NEW {parts[1].upper()} " + " ".join(parts[2:])
+        elif cmd in ("RUN", "DONE", "ATTN", "DROP"):
+            if len(parts) >= 2:
+                line = f"{cmd} {parts[1].upper()}"
+        remember(line)
         ok = send(line)
-        if not ok and cmd in {"RUN", "DONE", "ATTN", "IDLE"}:
+        if not ok and cmd in {"RUN", "DONE", "ATTN", "IDLE", "NEW"}:
             send(line)  # one retry after serial_loop may have reopened
         self.send_response(200 if ok else 503)
         self.end_headers()

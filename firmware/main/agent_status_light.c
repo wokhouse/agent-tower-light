@@ -18,6 +18,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -47,12 +48,11 @@ static const char *TAG = "AGENT-LIGHT";
 static uint16_t g_base_mireds = BASE_MIREDS;
 static uint8_t  g_base_level  = BASE_LEVEL;
 
-static volatile agent_state_t g_state       = ST_IDLE;
-static volatile bool          g_bulb_bound  = false;
-static volatile bool          g_join_open   = false;
-static esp_timer_handle_t     g_retry_timer = NULL;
-static esp_timer_handle_t     g_apply_timer = NULL;
-static esp_timer_handle_t     g_red_timer   = NULL;
+static volatile bool      g_bulb_bound = false;
+static volatile bool      g_join_open  = false;
+static esp_timer_handle_t g_retry_timer = NULL;
+static esp_timer_handle_t g_apply_timer = NULL;
+static esp_timer_handle_t g_red_timer   = NULL;
 
 /* ---------- ZCL command senders (call with the zigbee lock held) ---------- */
 
@@ -91,31 +91,108 @@ static void send_red(uint16_t transition_ds)
     ezb_zcl_color_control_move_to_hue_and_saturation_cmd_req(&cmd);
 }
 
-/* Sends the Zigbee commands that encode a state. Safe from any task except the
- * zigbee main-loop context (takes the stack lock itself). */
-static void apply_state(agent_state_t st)
+/* ---------------- Session table ---------------------------------------------
+ * The light mirrors several agent sessions at once. NEW adds one; state
+ * commands carry its id. The array is kept in display order: finished
+ * sessions float to the top (most recent finish first), then needs-you,
+ * then running in arrival order. */
+
+#define ASL_LEGACY_ID "main" /* bare RUN/DONE/ATTN act on this id */
+
+static asl_session_t g_sessions[ASL_MAX_SESSIONS];
+static int           g_nsessions;
+static uint32_t      g_seq;
+
+static asl_session_t *session_find(const char *id)
+{
+    for (int i = 0; i < g_nsessions; i++) {
+        if (strcmp(g_sessions[i].id, id) == 0) {
+            return &g_sessions[i];
+        }
+    }
+    return NULL;
+}
+
+static int session_rank(const asl_session_t *s)
+{
+    return s->st == ST_DONE ? 0 : (s->st == ST_ATTN ? 1 : 2);
+}
+
+/* Insertion sort; the table is at most 12 entries. */
+static void sessions_sort(void)
+{
+    for (int i = 1; i < g_nsessions; i++) {
+        asl_session_t key = g_sessions[i];
+        int           rk  = session_rank(&key);
+        int           j   = i - 1;
+        while (j >= 0) {
+            int rj   = session_rank(&g_sessions[j]);
+            bool mov;
+            if (rj != rk) {
+                mov = rj > rk;
+            } else if (rk == 0) {
+                mov = g_sessions[j].seq < key.seq; /* finished: newest first */
+            } else {
+                mov = g_sessions[j].seq > key.seq; /* others: stable order  */
+            }
+            if (!mov) {
+                break;
+            }
+            g_sessions[j + 1] = g_sessions[j];
+            j--;
+        }
+        g_sessions[j + 1] = key;
+    }
+}
+
+/* Create or update a session. `title` may be NULL to leave it alone. */
+static void session_touch(const char *id, agent_state_t st, const char *title)
+{
+    asl_session_t *s = session_find(id);
+    if (!s) {
+        if (g_nsessions >= ASL_MAX_SESSIONS) {
+            ESP_LOGW(TAG, "Session table full; ignoring id %s", id);
+            return;
+        }
+        s = &g_sessions[g_nsessions++];
+        memset(s, 0, sizeof(*s));
+        snprintf(s->id, sizeof(s->id), "%s", id);
+    }
+    s->st  = st;
+    s->seq = g_seq++;
+    if (title && *title) {
+        snprintf(s->title, sizeof(s->title), "%s", title);
+    }
+    sessions_sort();
+}
+
+static void session_drop(const char *id)
+{
+    asl_session_t *s = session_find(id);
+    if (!s) {
+        return;
+    }
+    int idx = (int)(s - g_sessions);
+    memmove(&g_sessions[idx], &g_sessions[idx + 1],
+            sizeof(asl_session_t) * (size_t)(g_nsessions - idx - 1));
+    g_nsessions--;
+}
+
+/* The bulb mirrors the whole table: off when empty, white baseline otherwise.
+ * ATTN events take the attention_flash path instead. */
+static void bulb_apply(void)
 {
     if (!g_bulb_bound) {
-        ESP_LOGI(TAG, "No bulb bound yet: state %d queued", (int)st);
         return;
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    switch (st) {
-    case ST_IDLE:
+    if (g_nsessions == 0) {
         send_off();
-        break;
-    case ST_RUN:
-    case ST_DONE:
-    case ST_ATTN:
-    default:
-        /* The lamp baseline: on, set level, set white. ATTN adds a red flash
-         * on top (attention_flash), then lands back here. */
+    } else {
         send_on_base();
         send_white(2);
-        break;
     }
     esp_zigbee_lock_release();
-    ESP_LOGI(TAG, "Applied state %d to bulb", (int)st);
 }
 
 /* ---------------- Attention flash: red for 1 s, then back to white --------- */
@@ -127,7 +204,11 @@ static void red_restore_cb(void *arg)
         return;
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    send_white(3); /* fade back over 0.3 s */
+    if (g_nsessions == 0) {
+        send_off();
+    } else {
+        send_white(3); /* fade back over 0.3 s */
+    }
     esp_zigbee_lock_release();
 }
 
@@ -144,7 +225,8 @@ static void attention_flash(void)
         }
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    send_red(1); /* fade to red over 0.1 s */
+    send_on_base(); /* works from a cold (off) bulb too */
+    send_red(1);    /* fade to red over 0.1 s */
     esp_zigbee_lock_release();
     esp_timer_stop(g_red_timer); /* ignore NOT_RUNNING; restarts the 1 s hold */
     esp_timer_start_once(g_red_timer, 1000 * 1000);
@@ -154,14 +236,14 @@ static void attention_flash(void)
  * locks internally). */
 static void render_screen(void)
 {
-    display_render(g_state, NULL, g_bulb_bound, g_join_open);
+    display_render(g_sessions, g_nsessions, g_bulb_bound, g_join_open);
 }
 
-/* Apply the current state from a timer context (safe with the lock). */
+/* Re-assert the bulb state from a timer context (safe with the lock). */
 static void apply_timer_cb(void *arg)
 {
     (void)arg;
-    apply_state(g_state);
+    bulb_apply();
 }
 
 static void apply_deferred(uint64_t delay_us)
@@ -263,49 +345,107 @@ static void retry_cb(void *arg)
 
 /* ---------------- Serial command input ------------------------------------- */
 
-static void set_state(agent_state_t st)
+/* Take the next whitespace-delimited token; returns NULL at end of line.
+ * Advances *pp past the token. */
+static char *next_tok(char **pp)
 {
-    g_state = st;
-    if (st == ST_ATTN) {
-        attention_flash(); /* red 1 s, then apply_state's baseline via the timer */
-        if (!g_bulb_bound) {
-            apply_state(st);
-        }
-    } else {
-        apply_state(st);
+    char *p = *pp;
+    while (*p == ' ' || *p == '\t') {
+        p++;
     }
-    render_screen();
+    if (*p == '\0' || *p == '\n' || *p == '\r') {
+        return NULL;
+    }
+    char *start = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+        p++;
+    }
+    if (*p) {
+        *p = '\0';
+        *pp = p + 1;
+    } else {
+        *pp = p;
+    }
+    return start;
 }
 
 static void handle_line(char *line)
 {
-    /* uppercase in place, then split an optional trailing integer argument */
-    for (char *p = line; *p; p++) {
-        *p = (char)toupper((unsigned char)*p);
-    }
-    char cmd[16] = {0};
-    int  arg     = -1;
-    if (sscanf(line, "%15s %d", cmd, &arg) < 1 || cmd[0] == '\0') {
+    /* only the command word is case-folded; session titles keep their case */
+    char  cmd[16] = {0};
+    char *rest    = line;
+    char *raw     = next_tok(&rest);
+    if (!raw) {
         return;
     }
-    if (strcmp(cmd, "RUN") == 0) {
-        set_state(ST_RUN);
-    } else if (strcmp(cmd, "DONE") == 0) {
-        set_state(ST_DONE);
-    } else if (strcmp(cmd, "ATTN") == 0) {
-        set_state(ST_ATTN);
-    } else if (strcmp(cmd, "IDLE") == 0) {
-        set_state(ST_IDLE);
+    snprintf(cmd, sizeof(cmd), "%s", raw);
+    for (char *p = cmd; *p; p++) {
+        *p = (char)toupper((unsigned char)*p);
+    }
+
+    bool is_new  = strcmp(cmd, "NEW") == 0;
+    bool is_run  = strcmp(cmd, "RUN") == 0;
+    bool is_done = strcmp(cmd, "DONE") == 0;
+    bool is_attn = strcmp(cmd, "ATTN") == 0;
+    bool is_drop = strcmp(cmd, "DROP") == 0;
+
+    if (is_new || is_run || is_done || is_attn || is_drop) {
+        char *rid   = next_tok(&rest);
+        char  id[ASL_ID_LEN + 1];
+        snprintf(id, sizeof(id), "%s", rid ? rid : ASL_LEGACY_ID);
+        for (char *p = id; *p; p++) {
+            *p = (char)toupper((unsigned char)*p);
+        }
+        if (is_new) {
+            char *title = rest;
+            while (*title == ' ' || *title == '\t') {
+                title++;
+            }
+            size_t n = strlen(title);
+            while (n && (title[n - 1] == '\n' || title[n - 1] == '\r' || title[n - 1] == ' ')) {
+                title[--n] = '\0';
+            }
+            session_touch(id, ST_RUN, title);
+            bulb_apply();
+        } else if (is_drop) {
+            session_drop(id);
+            bulb_apply();
+        } else {
+            session_touch(id, is_attn ? ST_ATTN : (is_done ? ST_DONE : ST_RUN), NULL);
+            if (is_attn) {
+                attention_flash();
+            } else {
+                bulb_apply();
+            }
+        }
+        render_screen();
+    } else if (strcmp(cmd, "IDLE") == 0 || strcmp(cmd, "CLEAR") == 0) {
+        g_nsessions = 0;
+        bulb_apply();
+        render_screen();
     } else if (strcmp(cmd, "WHITE") == 0) {
-        apply_deferred(0);
-    } else if (strcmp(cmd, "CT") == 0 && arg >= 140 && arg <= 600) {
-        g_base_mireds = (uint16_t)arg;
-        apply_deferred(0);
-        ESP_LOGI(TAG, "Baseline color temperature: %d mired (%d K)", arg, 1000000 / arg);
-    } else if (strcmp(cmd, "LVL") == 0 && arg >= 0 && arg <= 254) {
-        g_base_level = (uint8_t)arg;
-        apply_deferred(0);
-        ESP_LOGI(TAG, "Baseline level: %d/254", arg);
+        if (g_bulb_bound) {
+            esp_zigbee_lock_acquire(portMAX_DELAY);
+            send_on_base();
+            send_white(0);
+            esp_zigbee_lock_release();
+        }
+    } else if (strcmp(cmd, "CT") == 0) {
+        char *a = next_tok(&rest);
+        int   v = a ? atoi(a) : -1;
+        if (v >= 140 && v <= 600) {
+            g_base_mireds = (uint16_t)v;
+            apply_deferred(0);
+            ESP_LOGI(TAG, "Baseline color temperature: %d mired (%d K)", v, 1000000 / v);
+        }
+    } else if (strcmp(cmd, "LVL") == 0) {
+        char *a = next_tok(&rest);
+        int   v = a ? atoi(a) : -1;
+        if (v >= 0 && v <= 254) {
+            g_base_level = (uint8_t)v;
+            apply_deferred(0);
+            ESP_LOGI(TAG, "Baseline level: %d/254", v);
+        }
     } else if (strcmp(cmd, "PAIR") == 0) {
         esp_zigbee_lock_acquire(portMAX_DELAY);
         ezb_bdb_open_network(180);
@@ -319,7 +459,8 @@ static void handle_line(char *line)
         zdo_find_bulb();
         esp_zigbee_lock_release();
     } else if (strcmp(cmd, "HELP") == 0) {
-        ESP_LOGI(TAG, "Commands: RUN DONE ATTN IDLE WHITE CT<mired> LVL<0-254> PAIR SCAN");
+        ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN <id> | DROP <id> | CLEAR "
+                       "| WHITE | CT<mired> | LVL<0-254> | PAIR | SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);
     }
@@ -328,7 +469,7 @@ static void handle_line(char *line)
 static void serial_task(void *arg)
 {
     (void)arg;
-    char line[64];
+    char line[128];
     while (fgets(line, sizeof(line), stdin) != NULL) {
         handle_line(line);
     }
@@ -442,7 +583,7 @@ void app_main(void)
     display_init();
     render_screen();
 
-    ESP_LOGI(TAG, "agent-status-light pass 2: coordinator + bulb + LCD");
+    ESP_LOGI(TAG, "agent-status-light pass 4: session board + bulb baseline");
     xTaskCreate(zigbee_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(serial_task, "serial_cmd", 4096, NULL, 6, NULL);
 }
