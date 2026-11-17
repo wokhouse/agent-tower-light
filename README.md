@@ -17,6 +17,9 @@ Zigbee status light for agent state. No cloud.
   middle, `+` finished (newest first) and `.` idle at the bottom.
 - Rows are colour-coded by state: **white** = idle/finished, **blue** = running,
   **green** = needs attention, **red** = error.
+- Live markers animate: the running row's marker spins (`| / - \`), the
+  needs-you marker blinks (0.6 s on/off). A 300 ms firmware timer redraws
+  only the 12x14 px marker cells, so the rest of the screen never repaints.
 - A lightbulb icon sits in the screen's top-right corner: solid when the bulb is linked; crossed out and blinking while the network is pairing (until the bulb joins).
 
 ## Protocol (HTTP to the daemon, or one serial line per command at 115200)

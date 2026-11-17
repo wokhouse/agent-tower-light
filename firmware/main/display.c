@@ -302,6 +302,41 @@ static void blink_cb(void *arg)
     xSemaphoreGive(s_lock);
 }
 
+// ---------------- live markers: spinner for running, blink for needs-you ----
+// One 300 ms tick redraws only the marker cell (12x14 px) of animated rows.
+// The row colour bands were set by display_render and stay valid.
+static const asl_session_t *s_anim_sessions;
+static int                  s_anim_count;
+static esp_timer_handle_t   s_anim_timer;
+static uint8_t              s_anim_frame;
+
+static const char SPIN_CH[] = "|/-\\";
+
+static void anim_cb(void *arg)
+{
+    (void)arg;
+    if (!s_panel || !s_anim_sessions) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_anim_frame++;
+    int y = ROW_Y0;
+    for (int i = 0; i < s_anim_count && y + 7 * TEXT_SCALE <= DISP_H; i++, y += ROW_STEP) {
+        char m = 0;
+        if (s_anim_sessions[i].st == ST_RUN) {
+            m = SPIN_CH[s_anim_frame & 3u];                      // one turn / 1.2 s
+        } else if (s_anim_sessions[i].st == ST_ATTN) {
+            m = ((s_anim_frame >> 1) & 1u) ? '!' : ' ';          // 0.6 s on/off
+        } else {
+            continue;
+        }
+        char cell[2] = { m, '\0' };
+        draw_text(6, y, cell, TEXT_SCALE);
+        push_region(6, y, 6 * TEXT_SCALE, 7 * TEXT_SCALE);
+    }
+    xSemaphoreGive(s_lock);
+}
+
 static uint8_t state_color(agent_state_t st)
 {
     switch (st) {
@@ -327,6 +362,17 @@ void display_render(const asl_session_t *sessions, int count,
         s_rowcolor[y] = COL_WHITE;
     }
     draw_bulb(ICON_X, ICON_Y, bulb_found);
+
+    s_anim_sessions = sessions; // stable storage owned by the caller (globals)
+    s_anim_count    = count;
+    if (s_anim_timer == NULL) {
+        const esp_timer_create_args_t args = { .callback = anim_cb, .name = "anim" };
+        if (esp_timer_create(&args, &s_anim_timer) == ESP_OK) {
+            esp_timer_start_periodic(s_anim_timer, 300 * 1000);
+        } else {
+            s_anim_timer = NULL; // static markers still render; only motion is lost
+        }
+    }
 
     int y = ROW_Y0;
     for (int i = 0; i < count && i < ASL_MAX_SESSIONS && y + 7 * TEXT_SCALE <= DISP_H; i++) {

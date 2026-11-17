@@ -115,14 +115,16 @@ class Screen:
                     for sx in range(ICON_SCALE):
                         self.fb_set(px + sx, py + sy, COL_WHITE)
 
-    def board(self, rows, linked, icon_visible=True):
+    def board(self, rows, linked, icon_visible=True, marker_override=None):
         if icon_visible:
             self.draw_bulb(linked)
         y = ROW_Y0
-        for st, title in rows:
+        for idx, (st, title) in enumerate(rows):
             if y + 7 * TEXT_SCALE > DISP_H:
                 break
             marker, col = STATE[st]
+            if marker_override and idx in marker_override:
+                marker = marker_override[idx]
             self.draw_text(6, y, f"{marker} {title}", TEXT_SCALE, col)
             y += ROW_STEP
 
@@ -154,6 +156,61 @@ ROWS = [
 ]
 
 
+def gif_bytes(frames, scale=2, delay_ms=300):
+    """Animated GIF89a, hand-encoded (no PIL). Uncompressed LZW: clear code
+    before every literal keeps the encoder this small."""
+    W, H = DISP_W * scale, DISP_H * scale
+    gct = b"".join(bytes(PALETTE[c]) for c in range(5)) + b"\x00" * 9  # pad to 8
+
+    def pack_codes(codes):
+        # LSB-first bit packing, 9 bits per code
+        data = bytearray()
+        acc, nbits = 0, 0
+        for code in codes:
+            for b in range(9):
+                acc |= ((code >> b) & 1) << nbits
+                nbits += 1
+                if nbits == 8:
+                    data.append(acc)
+                    acc, nbits = 0, 0
+        if nbits:
+            data.append(acc)
+        return bytes(data)
+
+    def lzw(fb):
+        raw = bytearray()
+        for y in range(DISP_H):
+            for _ in range(scale):
+                for x in range(DISP_W):
+                    for _ in range(scale):
+                        raw.append(fb[y][x])
+        codes = []
+        i = 0
+        while i < len(raw):
+            codes.append(256)  # clear
+            codes.extend(raw[i:i + 250])
+            i += 250
+        codes.append(257)  # end of data
+        packed = pack_codes(codes)
+        out = bytearray([8])  # LZW minimum code size
+        for i in range(0, len(packed), 255):
+            chunk = packed[i:i + 255]
+            out.append(len(chunk))
+            out.extend(chunk)
+        out.append(0)
+        return bytes(out)
+
+    out = bytearray(b"GIF89a")
+    out += struct.pack("<HH", W, H) + bytes([0x82, 0, 0]) + gct
+    out += bytes([0x21, 0xFF, 0x0B]) + b"NETSCAPE2.0" + bytes([3, 1, 0, 0, 0])
+    for fb in frames:
+        out += bytes([0x21, 0xF9, 4, 0x04]) + struct.pack("<H", delay_ms // 10) + bytes([0, 0])
+        out += bytes([0x2C]) + struct.pack("<HHHH", 0, 0, W, H) + bytes([0])
+        out += lzw(fb)
+    out += bytes([0x3B])
+    return bytes(out)
+
+
 def main():
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
     outdir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +231,21 @@ def main():
     s.board(ROWS, linked=False, icon_visible=False)  # blink-off frame
     p = outdir / "board_color_pairing_off.png"
     p.write_bytes(s.png())
+    print(p)
+
+    # Animated loop: exactly the firmware's 300 ms marker timer.
+    SPIN = "|/-\\"  # same four frames as SPIN_CH in display.c
+    run_i = [i for i, (st, _) in enumerate(ROWS) if st == "run"]
+    attn_i = [i for i, (st, _) in enumerate(ROWS) if st == "attn"]
+    frames = []
+    for f in range(4):
+        s = Screen()
+        ov = {i: SPIN[f & 3] for i in run_i}
+        ov.update({i: ("!" if (f >> 1) & 1 else " ") for i in attn_i})
+        s.board(ROWS, linked=True, marker_override=ov)
+        frames.append(s.fb)
+    p = outdir / "board_anim.gif"
+    p.write_bytes(gif_bytes(frames))
     print(p)
 
 
