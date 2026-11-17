@@ -115,7 +115,13 @@ static asl_session_t *session_find(const char *id)
 
 static int session_rank(const asl_session_t *s)
 {
-    return s->st == ST_DONE ? 0 : (s->st == ST_ATTN ? 1 : 2);
+    switch (s->st) {
+    case ST_DONE: return 0;
+    case ST_ERR:  return 1;
+    case ST_ATTN: return 2;
+    case ST_RUN:  return 3;
+    default:      return 4; /* idle at the bottom */
+    }
 }
 
 /* Insertion sort; the table is at most 12 entries. */
@@ -178,8 +184,19 @@ static void session_drop(const char *id)
     g_nsessions--;
 }
 
-/* The bulb mirrors the whole table: off when empty, white baseline otherwise.
- * ATTN events take the attention_flash path instead. */
+/* The bulb mirrors the whole table: off when empty, red solid while any
+ * session is in error, white baseline otherwise. ATTN events take the
+ * attention_flash path instead. */
+static bool any_error(void)
+{
+    for (int i = 0; i < g_nsessions; i++) {
+        if (g_sessions[i].st == ST_ERR) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void bulb_apply(void)
 {
     if (!g_bulb_bound) {
@@ -188,6 +205,9 @@ static void bulb_apply(void)
     esp_zigbee_lock_acquire(portMAX_DELAY);
     if (g_nsessions == 0) {
         send_off();
+    } else if (any_error()) {
+        send_on_base();
+        send_red(2); /* stay red while an error row is live */
     } else {
         send_on_base();
         send_white(2);
@@ -206,6 +226,8 @@ static void red_restore_cb(void *arg)
     esp_zigbee_lock_acquire(portMAX_DELAY);
     if (g_nsessions == 0) {
         send_off();
+    } else if (any_error()) {
+        send_red(3); /* an error row is live: back to solid red, not white */
     } else {
         send_white(3); /* fade back over 0.3 s */
     }
@@ -387,9 +409,10 @@ static void handle_line(char *line)
     bool is_run  = strcmp(cmd, "RUN") == 0;
     bool is_done = strcmp(cmd, "DONE") == 0;
     bool is_attn = strcmp(cmd, "ATTN") == 0;
+    bool is_err  = strcmp(cmd, "ERR") == 0;
     bool is_drop = strcmp(cmd, "DROP") == 0;
 
-    if (is_new || is_run || is_done || is_attn || is_drop) {
+    if (is_new || is_run || is_done || is_attn || is_err || is_drop) {
         char *rid   = next_tok(&rest);
         char  id[ASL_ID_LEN + 1];
         snprintf(id, sizeof(id), "%s", rid ? rid : ASL_LEGACY_ID);
@@ -411,7 +434,7 @@ static void handle_line(char *line)
             session_drop(id);
             bulb_apply();
         } else {
-            session_touch(id, is_attn ? ST_ATTN : (is_done ? ST_DONE : ST_RUN), NULL);
+            session_touch(id, is_attn ? ST_ATTN : (is_err ? ST_ERR : (is_done ? ST_DONE : ST_RUN)), NULL);
             if (is_attn) {
                 attention_flash();
             } else {
@@ -459,7 +482,7 @@ static void handle_line(char *line)
         zdo_find_bulb();
         esp_zigbee_lock_release();
     } else if (strcmp(cmd, "HELP") == 0) {
-        ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN <id> | DROP <id> | CLEAR "
+        ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN|ERR <id> | DROP <id> | CLEAR "
                        "| WHITE | CT<mired> | LVL<0-254> | PAIR | SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);

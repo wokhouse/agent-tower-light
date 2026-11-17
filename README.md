@@ -10,8 +10,12 @@ Zigbee status light for agent state. No cloud.
 
 - The bulb holds a white baseline (warm white at a set brightness) whenever any agent session is active.
 - `ATTN` flashes the bulb red for one second, then returns to white.
+- Any session in error: the bulb holds solid red until that row changes.
 - No sessions: bulb off.
-- The 1.47" LCD shows one line per agent session, sorted: `+` finished (newest first), `!` needs you, `>` running.
+- The 1.47" LCD shows one line per agent session in a large 2x font, sorted:
+  `+` finished (newest first), `x` error, `!` needs you, `>` running, `.` idle.
+- Rows are colour-coded by state: **white** = idle/finished, **blue** = running,
+  **green** = needs attention, **red** = error.
 - A lightbulb icon sits in the screen's top-right corner: solid when the bulb is linked; crossed out and blinking while the network is pairing (until the bulb joins).
 
 ## Protocol (HTTP to the daemon, or one serial line per command at 115200)
@@ -21,7 +25,8 @@ Zigbee status light for agent state. No cloud.
 | `NEW <id> <title>`  | Add or update a session row (title max 32 chars, ASCII printable)                       |
 | `RUN <id>`          | Mark running; bulb holds the white baseline                                             |
 | `DONE <id>`         | Mark finished; row floats to the top                                                    |
-| `ATTN <id>`         | Mark needs-you; bulb flashes red for 1 s, returns to white                              |
+| `ATTN <id>`         | Mark needs-you (green row); bulb flashes red for 1 s, returns to white                |
+| `ERR <id>`          | Mark error (red row); bulb holds solid red while any error row is live                |
 | `DROP <id>`         | Remove a row                                                                            |
 | `CLEAR` / `IDLE`    | Remove all rows; bulb off                                                              |
 | `CT <mired>`        | White baseline color temperature (140-600; default 370 = 2700 K)                        |

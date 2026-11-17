@@ -12,11 +12,14 @@
 
 /* Serial protocol (one line per command):
  *   NEW <id> <title>   add/rename a session, state = running
- *   RUN|DONE|ATTN <id> set a session's state (bare forms act on id "main")
+ *   RUN|DONE|ATTN|ERR <id> set a session's state (bare forms act on id "main")
  *   DROP <id>          remove a session
  *   CLEAR | IDLE       drop all sessions
  *   WHITE | CT <mired> | LVL <0-254>   lamp baseline
  *   PAIR | SCAN | HELP
+ *
+ * Screen colour code: white = idle/finished, blue = running,
+ * green = needs attention, red = error.
  */
 
 /* The agent state the light mirrors. Shared with display.c. */
@@ -25,6 +28,7 @@ typedef enum {
     ST_RUN,
     ST_DONE,
     ST_ATTN,
+    ST_ERR,
 } agent_state_t;
 
 /* One tracked agent session. Shared with display.c. */

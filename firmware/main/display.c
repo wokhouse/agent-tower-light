@@ -27,7 +27,26 @@ static uint8_t s_fb[DISP_H][FB_COLS];
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static SemaphoreHandle_t s_lock;
-static uint16_t s_fg_color, s_bg_color;   // current palette, used by push_fb
+
+// Color code by state (user spec): white = idle/finished, blue = running,
+// green = needs attention, red = error. The framebuffer stays 1 bit; the
+// colour lives per pixel-ROW (s_rowcolor), since every text row and the icon
+// occupy a single-colour band.
+enum {
+    COL_BG = 0,
+    COL_WHITE,
+    COL_BLUE,
+    COL_GREEN,
+    COL_RED,
+};
+static const uint16_t s_palette[] = {
+    [COL_BG]    = 0x0000,
+    [COL_WHITE] = (0xEB << 8) | (0xEB << 3) | 0xEB, // rgb565(235,235,235)
+    [COL_BLUE]  = (0x00 << 8) | (0x8C << 3) | 0xFF, // rgb565(0,140,255)
+    [COL_GREEN] = (0x00 << 8) | (0xE6 << 3) | 0x6E, // rgb565(0,230,110)
+    [COL_RED]   = (0xFF << 8) | (0x3C << 3) | 0x28, // rgb565(255,60,40)
+};
+static uint8_t s_rowcolor[DISP_H];
 
 static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -53,7 +72,7 @@ static void fb_clear(bool on)
     memset(s_fb, on ? 0xFF : 0x00, sizeof(s_fb));
 }
 
-static void blit_glyph(int x, int y, char c, int scale, uint16_t fg, uint16_t bg)
+static void blit_glyph(int x, int y, char c, int scale)
 {
     if (c < 32 || c > 126) {
         c = '?';
@@ -71,7 +90,7 @@ static void blit_glyph(int x, int y, char c, int scale, uint16_t fg, uint16_t bg
     }
 }
 
-static void draw_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg)
+static void draw_text(int x, int y, const char *s, int scale)
 {
     int cx = x;
     while (*s) {
@@ -81,7 +100,7 @@ static void draw_text(int x, int y, const char *s, int scale, uint16_t fg, uint1
                 fb_set(cx + sx, y + sy, false);
             }
         }
-        blit_glyph(cx, y, *s++, scale, fg, bg);
+        blit_glyph(cx, y, *s++, scale);
         cx += 6 * scale;
         if (cx > DISP_W - 6 * scale) {
             break;
@@ -97,10 +116,11 @@ static void push_fb(void)
 {
     uint16_t row[DISP_W];
     for (int y = 0; y < DISP_H; y++) {
+        uint16_t fg = s_palette[s_rowcolor[y]];
         for (int i = 0; i < FB_COLS; i++) {
             uint8_t bits = s_fb[y][i];
             for (int b = 0; b < 8; b++) {
-                row[i * 8 + b] = (bits >> b) & 1 ? s_fg_color : s_bg_color;
+                row[i * 8 + b] = (bits >> b) & 1 ? fg : s_palette[COL_BG];
             }
         }
         esp_lcd_panel_draw_bitmap(s_panel, 0, y, DISP_W, y + 1, row);
@@ -197,13 +217,20 @@ static const char *BULB_GLYPH[] = {
 };
 #define BULB_W 9
 #define BULB_H 10
-#define ICON_X (DISP_W - BULB_W - 6)
-#define ICON_Y 3
+#define ICON_SCALE 2
+#define ICON_X (DISP_W - BULB_W * ICON_SCALE - 6)
+#define ICON_Y 1
 // Icon region incl. the cross-out overhang; kept clear of the first list row.
 #define ICON_RX (ICON_X - 4)
-#define ICON_RY (ICON_Y - 2)
-#define ICON_RW (BULB_W + 8)
-#define ICON_RH (BULB_H + 8)
+#define ICON_RY 0
+#define ICON_RW (BULB_W * ICON_SCALE + 8)
+#define ICON_RH 27
+
+// Font is 2x the built-in 5x7 (10x14 cells, 12 px advance): readable at arm's
+// length on the 1.47" panel. Eight rows fit under the icon.
+#define TEXT_SCALE 2
+#define ROW_Y0 28
+#define ROW_STEP 18
 
 static esp_timer_handle_t s_blink_timer;
 static bool               s_icon_visible = true;
@@ -213,16 +240,23 @@ static void draw_bulb(int x, int y, bool linked)
     for (int r = 0; r < BULB_H; r++) {
         for (int c = 0; c < BULB_W; c++) {
             if (BULB_GLYPH[r][c] == '#') {
-                fb_set(x + c, y + r, true);
+                for (int sy = 0; sy < ICON_SCALE; sy++) {
+                    for (int sx = 0; sx < ICON_SCALE; sx++) {
+                        fb_set(x + c * ICON_SCALE + sx, y + r * ICON_SCALE + sy, true);
+                    }
+                }
             }
         }
     }
-    if (!linked) { // cross it out: a 2px diagonal across the bulb
-        for (int i = -2; i <= BULB_W + 1; i++) {
-            int px = x + i;
-            int py = y + BULB_H + 1 - i;
-            fb_set(px, py, true);
-            fb_set(px + 1, py, true);
+    if (!linked) { // cross it out: a diagonal across the bulb
+        for (int i = -1; i <= BULB_W + 1; i++) {
+            int px = x + i * ICON_SCALE;
+            int py = y + (BULB_H + 1 - i) * ICON_SCALE;
+            for (int sy = 0; sy < ICON_SCALE; sy++) {
+                for (int sx = 0; sx < ICON_SCALE; sx++) {
+                    fb_set(px + sx, py + sy, true);
+                }
+            }
         }
     }
 }
@@ -236,10 +270,11 @@ static void push_region(int x, int y, int w, int h)
         if (py < 0 || py >= DISP_H) {
             continue;
         }
+        uint16_t fg = s_palette[s_rowcolor[py]];
         for (int i = 0; i < w; i++) {
             int px = x + i;
             bool on = px >= 0 && px < DISP_W && (s_fb[py][px >> 3] & (uint8_t)(1u << (px & 7)));
-            row[i] = on ? s_fg_color : s_bg_color;
+            row[i] = on ? fg : s_palette[COL_BG];
         }
         esp_lcd_panel_draw_bitmap(s_panel, x, py, x + w, py + 1, row);
     }
@@ -267,6 +302,16 @@ static void blink_cb(void *arg)
     xSemaphoreGive(s_lock);
 }
 
+static uint8_t state_color(agent_state_t st)
+{
+    switch (st) {
+    case ST_RUN:  return COL_BLUE;
+    case ST_ATTN: return COL_GREEN;
+    case ST_ERR:  return COL_RED;
+    default:      return COL_WHITE; // idle and finished read as neutral
+    }
+}
+
 void display_render(const asl_session_t *sessions, int count,
                     bool bulb_found, bool pairing_open)
 {
@@ -276,22 +321,29 @@ void display_render(const asl_session_t *sessions, int count,
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
 
-    s_fg_color = rgb565(235, 235, 235);
-    s_bg_color = rgb565(0, 0, 0);
     fb_clear(false);
+    memset(s_rowcolor, COL_BG, sizeof(s_rowcolor));
+    for (int y = ICON_RY; y < ICON_RY + ICON_RH; y++) {
+        s_rowcolor[y] = COL_WHITE;
+    }
+    draw_bulb(ICON_X, ICON_Y, bulb_found);
 
-    draw_bulb(DISP_W - BULB_W - 6, 3, bulb_found);
-
-    int y = 18; // clear of the bulb glyph
-    for (int i = 0; i < count && i < ASL_MAX_SESSIONS && y + 7 < DISP_H; i++) {
-        char row[40];
-        char marker = sessions[i].st == ST_DONE   ? '+'
-                      : sessions[i].st == ST_ATTN ? '!'
-                                                  : '>';
+    int y = ROW_Y0;
+    for (int i = 0; i < count && i < ASL_MAX_SESSIONS && y + 7 * TEXT_SCALE <= DISP_H; i++) {
+        char row[64];
+        char marker = sessions[i].st == ST_DONE      ? '+'
+                      : sessions[i].st == ST_ATTN     ? '!'
+                      : sessions[i].st == ST_ERR      ? 'x'
+                      : sessions[i].st == ST_IDLE     ? '.'
+                                                      : '>';
         snprintf(row, sizeof(row), "%c %s", marker,
                  sessions[i].title[0] ? sessions[i].title : sessions[i].id);
-        draw_text(6, y, row, 1, s_fg_color, s_bg_color);
-        y += 9;
+        uint8_t col = state_color(sessions[i].st);
+        for (int yy = y; yy < y + 7 * TEXT_SCALE && yy < DISP_H; yy++) {
+            s_rowcolor[yy] = col;
+        }
+        draw_text(6, y, row, TEXT_SCALE);
+        y += ROW_STEP;
     }
 
     push_fb();

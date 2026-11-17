@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from urllib.parse import unquote
 
-VALID = {"NEW", "RUN", "DONE", "ATTN", "DROP", "CLEAR", "IDLE",
+VALID = {"NEW", "RUN", "DONE", "ATTN", "ERR", "DROP", "CLEAR", "IDLE",
          "WHITE", "CT", "LVL", "PAIR", "SCAN", "HELP"}
 
 log = logging.getLogger("statusd")
@@ -63,7 +63,7 @@ def send(line: str) -> bool:
 
 def remember(line: str) -> None:
     """Track the command so a firmware reboot can be undone after reconnect."""
-    if line.split(" ", 1)[0] in ("NEW", "RUN", "DONE", "ATTN", "DROP", "CLEAR", "IDLE", "CT", "LVL"):
+    if line.split(" ", 1)[0] in ("NEW", "RUN", "DONE", "ATTN", "ERR", "DROP", "CLEAR", "IDLE", "CT", "LVL"):
         with lock:
             replay.append(line)
             del replay[:-40]  # bounded history
@@ -115,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"usage: /NEW/<id>/<title words>\n")
                 return
             line = f"NEW {parts[1].upper()} " + " ".join(parts[2:])
-        elif cmd in ("RUN", "DONE", "ATTN", "DROP"):
+        elif cmd in ("RUN", "DONE", "ATTN", "ERR", "DROP"):
             if len(parts) >= 2:
                 line = f"{cmd} {parts[1].upper()}"
         remember(line)
