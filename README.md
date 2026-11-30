@@ -87,7 +87,7 @@ every 5 s while no bulb is bound.
 
 ## Layout
 
-- `firmware/` — ESP-IDF v5.5 for ESP32-C6. The LCD uses the ST7789 driver and the 5x7 font. The firmware transfers eight rows at a time. It redraws only bands with a count change.
+- `firmware/` — ESP-IDF v5.5 for ESP32-C6. The LCD uses the ST7789 driver and the 5x7 font. The firmware redraws the full band when its color changes. For other count changes, it redraws only the digits and their background.
 - `daemon/` — Python 3. `python3 daemon/statusd.py --port /dev/ttyACM0`, then `curl localhost:7788/NEW/dfs1/paper%20trading`. `--dry-run` logs without a device. Needs `pyserial` for real use.
 - `tools/` — `render_states.py` draws PNG previews of the tower with the firmware's dimensions, colors, and font.
 
@@ -119,7 +119,7 @@ The unit uses `/dev/ttyACM0`. Change the unit's `--port` value if the board uses
 
 The plugin applies to the Hermes profile where you enable it. It tracks sessions from their next open or turn. Run `curl -fsS http://127.0.0.1:7788/hermes` to inspect the desired rows and the rows sent over USB.
 
-Run `python3 -m unittest discover -s tests -v` for the host tests.
+Run `python3 -m unittest discover -s tests -v` for the host tests. Install a host C compiler or set `CC` to include the LCD transfer tests.
 
 ## Build and flash
 

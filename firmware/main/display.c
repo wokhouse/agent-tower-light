@@ -23,10 +23,13 @@ static const char *TAG = "display";
 #define TOWER_GAP 8
 #define TOWER_BAND_H 96
 #define TOWER_COUNT_SCALE 9
+#define TOWER_COUNT_H (7 * TOWER_COUNT_SCALE)
+#define TOWER_COUNT_Y ((TOWER_BAND_H - TOWER_COUNT_H) / 2)
+#define TOWER_LENS_W (TOWER_W - 2 * TOWER_MARGIN)
 #define TOWER_LENS_EDGE_PCT 74
 #define LCD_RAM_W 240
 #define LCD_PCLK_HZ (12 * 1000 * 1000)
-#define TRANSFER_ROWS 8
+#define TRANSFER_PIXELS (32 * TOWER_LENS_W)
 #define BACKLIGHT_DIM_PCT 20
 #define BACKLIGHT_BRIGHT_PCT 50
 #define BACKLIGHT_DUTY_STEPS (1u << LEDC_TIMER_10_BIT)
@@ -43,13 +46,14 @@ static const uint8_t corner_inset[] = {6, 4, 3, 2, 1, 1};
 
 _Static_assert(2 * TOWER_MARGIN + TOWER_BANDS * TOWER_BAND_H + (TOWER_BANDS - 1) * TOWER_GAP == TOWER_H,
                "tower bands must fit the panel");
+_Static_assert(TOWER_COUNT_Y >= sizeof(corner_inset), "count must stay clear of the corners");
 
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_transfer_done;
-static DMA_ATTR uint16_t s_pixels[TRANSFER_ROWS * LCD_RAM_W];
-static uint16_t s_lens[TOWER_BANDS][TOWER_W - 2 * TOWER_MARGIN];
+static DMA_ATTR uint16_t s_pixels[TRANSFER_PIXELS];
+static uint16_t s_lens[TOWER_BANDS][TOWER_LENS_W];
 static bool s_drawn;
 static tower_counts_t s_last;
 
@@ -92,7 +96,7 @@ static uint16_t tint_digit(uint16_t band)
 static void init_lenses(void)
 {
     // Cache one curve per color. Each active lens is brightest at its center.
-    const int width = TOWER_W - 2 * TOWER_MARGIN;
+    const int width = TOWER_LENS_W;
     const unsigned range = 100u * width * width;
     for (int x = 0; x < width; x++) {
         int distance = 2 * x + 1 - width;
@@ -107,39 +111,15 @@ static void init_lenses(void)
     }
 }
 
-static void draw_row(uint16_t *row, int y, const tower_counts_t *counts)
+static int count_width(uint8_t count)
 {
-    for (int x = 0; x < TOWER_W; x++) {
-        row[x] = __builtin_bswap16(TOWER_BG);
-    }
-    if (y < TOWER_MARGIN) {
-        return;
-    }
-    int band = (y - TOWER_MARGIN) / (TOWER_BAND_H + TOWER_GAP);
-    int local_y = y - band_start(band);
-    if (band >= TOWER_BANDS || local_y >= TOWER_BAND_H) {
-        return;
-    }
+    int digits = count < 10 ? 1 : count < 100 ? 2 : 3;
+    return (digits * 6 - 1) * TOWER_COUNT_SCALE;
+}
 
-    unsigned count = counts->band[band];
-    // Use black for zero to keep contrast on a darker band.
-    uint16_t ink = count ? __builtin_bswap16(tint_digit(band_on[band])) : TOWER_BG;
-    int lower_edge = TOWER_BAND_H - 1 - local_y;
-    int edge = local_y < lower_edge ? local_y : lower_edge;
-    int inset = TOWER_MARGIN + (edge < sizeof(corner_inset) ? corner_inset[edge] : 0);
-    for (int x = inset; x < TOWER_W - inset; x++) {
-        row[x] = count ? s_lens[band][x - TOWER_MARGIN] : __builtin_bswap16(TOWER_OFF);
-    }
-
-    int text_y = local_y - (TOWER_BAND_H - 7 * TOWER_COUNT_SCALE) / 2;
-    if (text_y < 0 || text_y >= 7 * TOWER_COUNT_SCALE) {
-        return;
-    }
-    char label[4];
-    snprintf(label, sizeof(label), "%u", count);
-    int text_w = ((int)strlen(label) * 6 - 1) * TOWER_COUNT_SCALE;
-    int x = (TOWER_W - text_w) / 2;
-    unsigned mask = 1u << (text_y / TOWER_COUNT_SCALE);
+static void draw_digit_row(uint16_t *row, int x, int y, const char *label, uint16_t ink)
+{
+    unsigned mask = 1u << (y / TOWER_COUNT_SCALE);
     for (const char *p = label; *p; p++, x += 6 * TOWER_COUNT_SCALE) {
         const uint8_t *glyph = font5x7[*p - 32];
         for (int col = 0; col < 5; col++) {
@@ -161,9 +141,9 @@ static bool on_pixels_sent(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_
     return woke == pdTRUE;
 }
 
-static void transfer_rows(int width, int y, int rows)
+static void transfer_rows(int x, int y, int width, int rows)
 {
-    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y, width, y + rows, s_pixels));
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, x, y, x + width, y + rows, s_pixels));
     // SPI DMA reads this buffer after draw_bitmap returns.
     xSemaphoreTake(s_transfer_done, portMAX_DELAY);
 }
@@ -173,19 +153,58 @@ static void clear_panel_ram(void)
     // LCD reset does not clear every pixel in controller memory.
     ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 0, 0));
     memset(s_pixels, 0, sizeof(s_pixels));
-    for (int y = 0; y < TOWER_H; y += TRANSFER_ROWS) {
-        transfer_rows(LCD_RAM_W, y, TOWER_H - y < TRANSFER_ROWS ? TOWER_H - y : TRANSFER_ROWS);
+    const int strip = TRANSFER_PIXELS / LCD_RAM_W;
+    for (int y = 0; y < TOWER_H; y += strip) {
+        transfer_rows(0, y, LCD_RAM_W, TOWER_H - y < strip ? TOWER_H - y : strip);
     }
 }
 
-static void push_rows(int start, int end, const tower_counts_t *counts)
+static void push_band(int band, uint8_t count, uint8_t previous)
 {
-    for (int y = start; y < end; y += TRANSFER_ROWS) {
-        int rows = end - y < TRANSFER_ROWS ? end - y : TRANSFER_ROWS;
+    int x = TOWER_MARGIN;
+    int width = TOWER_LENS_W;
+    int first_row = 0;
+    int end_row = TOWER_BAND_H;
+    if (s_drawn && previous && count) {
+        // The lens color is unchanged. Cover both counts to erase old digits.
+        int text_w = count_width(count > previous ? count : previous);
+        x = (TOWER_W - text_w) / 2;
+        width = (text_w + 1) & ~1; // Keep each transfer a multiple of four bytes.
+        first_row = TOWER_COUNT_Y;
+        end_row = first_row + TOWER_COUNT_H;
+    }
+
+    char label[4];
+    snprintf(label, sizeof(label), "%u", (unsigned)count);
+    int text_x = (TOWER_W - count_width(count)) / 2 - x;
+    // Use black for zero to keep contrast on a darker band.
+    uint16_t ink = count ? __builtin_bswap16(tint_digit(band_on[band])) : TOWER_BG;
+    const uint16_t off = __builtin_bswap16(TOWER_OFF);
+    const int strip = TRANSFER_PIXELS / width;
+    for (int y = first_row; y < end_row; y += strip) {
+        int rows = end_row - y < strip ? end_row - y : strip;
         for (int i = 0; i < rows; i++) {
-            draw_row(s_pixels + i * TOWER_W, y + i, counts);
+            uint16_t *row = s_pixels + i * width;
+            int local_y = y + i;
+            int lower_edge = TOWER_BAND_H - 1 - local_y;
+            int edge = local_y < lower_edge ? local_y : lower_edge;
+            int corner = edge < (int)sizeof(corner_inset) ? corner_inset[edge] : 0;
+            memset(row, 0, corner * sizeof(*row));
+            memset(row + width - corner, 0, corner * sizeof(*row));
+            if (count) {
+                memcpy(row + corner, s_lens[band] + x - TOWER_MARGIN + corner,
+                       (width - 2 * corner) * sizeof(*row));
+            } else {
+                for (int col = corner; col < width - corner; col++) {
+                    row[col] = off;
+                }
+            }
+            int text_y = local_y - TOWER_COUNT_Y;
+            if (text_y >= 0 && text_y < TOWER_COUNT_H) {
+                draw_digit_row(row, text_x, text_y, label, ink);
+            }
         }
-        transfer_rows(TOWER_W, y, rows);
+        transfer_rows(x, band_start(band) + y, width, rows);
     }
 }
 
@@ -296,14 +315,9 @@ void display_init(void)
 void display_render(tower_counts_t counts)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_drawn) {
-        push_rows(0, TOWER_H, &counts);
-    } else {
-        for (int band = 0; band < TOWER_BANDS; band++) {
-            if (counts.band[band] != s_last.band[band]) {
-                int start = band_start(band);
-                push_rows(start, start + TOWER_BAND_H, &counts);
-            }
+    for (int band = 0; band < TOWER_BANDS; band++) {
+        if (!s_drawn || counts.band[band] != s_last.band[band]) {
+            push_band(band, counts.band[band], s_last.band[band]);
         }
     }
     unsigned percent = target_backlight(counts);
