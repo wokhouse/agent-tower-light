@@ -4,7 +4,6 @@ import hashlib
 import http.client
 import json
 import logging
-import re
 import threading
 import time
 import uuid
@@ -23,7 +22,6 @@ LOG = logging.getLogger(__name__)
 @dataclass
 class Session:
     id: str
-    title: str
     updated: float
     turns: set[str] = field(default_factory=set)
     prompts: set[str] = field(default_factory=set)
@@ -55,8 +53,7 @@ class StatusBridge:
     def _session(self, session_id, platform):
         if session_id not in self.sessions:
             sid = "H" + hashlib.sha256(session_id.encode()).hexdigest()[:7].upper()
-            surface = re.sub(r"[^a-zA-Z0-9 -]", "", str(platform or ""))[:16].strip()
-            self.sessions[session_id] = Session(sid, f"{surface.title() or 'Hermes'} {sid[1:]}", self.clock())
+            self.sessions[session_id] = Session(sid, self.clock())
         session = self.sessions[session_id]
         if str(platform or "").casefold() == "subagent":
             session.delegated = True
@@ -144,7 +141,7 @@ class StatusBridge:
             visible = ((session, state) for session, state in rows
                        if not session.delegated or state in {"RUN", "ATTN", "ERR"})
             selected = sorted(visible, key=lambda item: (PRIORITY[item[1]], -item[0].updated))[:DISPLAY_ROWS]
-            return [{"id": s.id, "state": state, "title": s.title} for s, state in selected]
+            return [{"id": s.id, "state": state} for s, state in selected]
 
     def _publish(self, rows):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.5)

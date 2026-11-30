@@ -44,6 +44,10 @@ class HermesHooksTest(unittest.TestCase):
         self.emit("on_session_finalize")
         self.assertEqual(self.phases(), [])
 
+    def test_snapshot_has_only_local_row_key_and_state(self):
+        self.emit("pre_llm_call", turn_id="t")
+        self.assertEqual(set(self.bridge.snapshot()[0]), {"id", "state"})
+
     def test_failed_and_interrupted_turns_are_distinct(self):
         self.emit("pre_llm_call", turn_id="t")
         self.emit("on_session_end", turn_id="t", failed=True)

@@ -3,7 +3,7 @@
 A USB desk display for Hermes sessions, modeled on an industrial tower light.
 It shows which sessions need you, which finished, and which are still active.
 The status link stays local: the Hermes plugin sends session states to
-`daemon/statusd.py`, which sends them to the board over USB serial.
+`daemon/statusd.py`, which sends anonymous counts and alerts over USB serial.
 
 ## Read the tower
 
@@ -42,6 +42,19 @@ After the flash, start the service again if you stopped it.
 
 ## Hermes setup
 
+### Upgrade an existing install
+
+The USB privacy update needs no firmware flash. Update the checkout first.
+Restart the daemon before you reload the plugin or restart Hermes. The new
+daemon accepts both snapshot formats. The old daemon rejects snapshots from
+the new plugin.
+
+```sh
+systemctl --user restart agent-status-light.service
+```
+
+### First install
+
 Run these commands from `~/projects/agent-tower-light` on the host that runs
 Hermes and has the board attached.
 
@@ -62,8 +75,8 @@ unplug the board. For automatic reconnects, use the board's stable device path
 under `/dev/serial/by-id/` in the unit and a Linux device rule that restores access.
 
 The plugin tracks sessions from their next open or turn in the profile where you
-enable it. It sends session IDs, states, and generated labels. It does not send
-chat text, prompts, answers, or tool arguments.
+enable it. It sends session keys and states to the daemon on localhost. It does
+not send chat text, prompts, answers, or tool arguments.
 
 The tower counts up to eight Hermes sessions and gives alerts priority. A
 delegated subagent adds to the blue count while it runs. When it finishes, it
@@ -79,31 +92,40 @@ for compatibility.
 ## Protocol
 
 Send one line per command over USB serial, or use the daemon's HTTP routes.
-For example, send `NEW demo Display check` over serial or run
-`curl -fsS http://127.0.0.1:7788/NEW/demo/Display%20check`.
+For example, send `NEW demo` over serial or run
+`curl -fsS http://127.0.0.1:7788/NEW/demo`.
+
+The daemon keeps session keys and manual IDs on the host. USB shows when counts
+change and when a new alert occurs. The daemon sends no titles, idle rows, or
+token totals. It no longer accepts `/TOK`.
 
 | Command | Effect on the tower |
 | --- | --- |
-| `NEW <id> <title>` | Add or update a session as active. Use up to 32 characters for the title. |
+| `NEW <id>` | Add or update a manual row as active. The daemon discards optional legacy titles. |
 | `RUN <id>` | Mark the session active (blue). |
 | `DONE <id>` | Mark the session done (green). |
 | `ATTN <id>` | Mark the session as needs attention (red). |
 | `ERR <id>` | Mark the session as failed (red). |
 | `DROP <id>` | Remove the session. |
-| `CLEAR` or `IDLE` | Clear the tower. Over HTTP, the daemon then restores live Hermes rows. |
+| `CLEAR` or `IDLE` | Clear the tower. Over HTTP, the daemon restores live Hermes counts. |
 
-A bare `RUN`, `DONE`, or `ATTN` acts on the session ID `MAIN`. The firmware
-keeps up to 12 rows. The daemon sends current Hermes rows after a serial reconnect.
+A bare `RUN`, `DONE`, or `ATTN` uses the manual ID `MAIN`. Manual IDs accept up
+to eight ASCII letters, digits, hyphens, or underscores. The daemon reserves
+eight board slots for Hermes and four for manual rows. It returns HTTP `409`
+when you add a fifth manual row. After a serial reconnect, it restores the
+current counts and pending bulb settings, not past session commands.
 
 The HTTP server defaults to `127.0.0.1:7788` and has no authentication. Do not
 bind it to a public interface. Run `curl -fsS http://127.0.0.1:7788/hermes` to
-compare the current rows with the rows the daemon sent over USB.
+compare the desired counts with the last counts sent over USB. The board does
+not acknowledge the counts.
 
 ### Serial-only commands
 
-`ROW <id> <state> <title>` sets a row and its state in one command. The state
-must be `IDLE`, `RUN`, `DONE`, `ATTN`, or `ERR`. `ROWS` reports the session table,
-tower counts, and backlight level.
+`ROW <id> <state>` sets a slot and its state. The state must be `IDLE`, `RUN`,
+`DONE`, `ATTN`, or `ERR`. The direct serial console still accepts an optional
+legacy title. `ROWS` reports the slots, tower counts, and backlight level. The
+daemon uses slot names `T1` to `T12`. A slot name does not identify a session.
 
 `statusd` opens the port with exclusive access. Run these commands from
 `firmware/` with the ESP-IDF environment active:
