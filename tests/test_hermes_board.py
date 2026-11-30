@@ -23,7 +23,7 @@ class HermesBoardTest(unittest.TestCase):
         self.board.sync(self.send)
         self.board.receive("a" * 32, [attention])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW H0000001 ATTN Hermes"])
+        self.assertEqual(self.lines, ["ROW T1 ATTN"])
 
     def test_source_expiry_drops_only_its_rows(self):
         self.board.receive("a" * 32, [row(1)])
@@ -33,40 +33,72 @@ class HermesBoardTest(unittest.TestCase):
         self.lines.clear()
         self.now += 13
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["DROP H0000001"])
+        self.assertEqual(self.lines, ["DROP T1"])
 
     def test_reconnect_keeps_pending_desired_state(self):
         self.board.receive("a" * 32, [row(1, "DONE")])
         self.board.sync(lambda _: False)
         self.board.sync(self.send)
         self.board.sync(self.send, reset=True)
-        self.assertEqual(self.lines, ["ROW H0000001 DONE Hermes"] * 2)
+        self.assertEqual(self.lines, ["ROW T1 DONE"] * 2)
 
-    def test_attention_takes_an_idle_slot_when_display_is_full(self):
+    def test_idle_rows_do_not_use_slots_on_the_board(self):
         self.board.receive("a" * 32, [row(i, "IDLE") for i in range(8)])
         self.board.sync(self.send)
-        self.lines.clear()
+        self.assertEqual(self.lines, [])
         self.board.receive("b" * 32, [row(8, "ATTN")])
         self.board.sync(self.send)
-        self.assertEqual(len(self.lines), 2)
-        self.assertTrue(self.lines[0].startswith("DROP "))
-        self.assertEqual(self.lines[1], "ROW H0000008 ATTN Hermes")
+        self.assertEqual(self.lines, ["ROW T1 ATTN"])
 
-    def test_rejects_command_injection_before_mutation(self):
+    def test_new_attention_flashes_when_count_stays_the_same(self):
+        self.board.receive("a" * 32, [row(1, "ATTN"), row(2)])
+        self.board.sync(self.send)
+        self.lines.clear()
+        self.board.receive("a" * 32, [row(1), row(2, "ATTN")])
+        self.board.sync(self.send)
+        self.board.sync(self.send)
+        self.assertEqual(self.lines, ["ATTN T2"])
+
+    def test_same_counts_from_different_sessions_are_silent(self):
+        self.board.receive("a" * 32, [row(1), row(2, "DONE")])
+        self.board.sync(self.send)
+        self.lines.clear()
+        self.board.receive("a" * 32, [row(1, "DONE"), row(2)])
+        self.board.sync(self.send)
+        self.assertEqual(self.lines, [])
+
+    def test_manual_rows_keep_their_slots_at_full_hermes_capacity(self):
+        for index in range(4):
+            self.assertTrue(self.board.update_manual(str(index), "RUN"))
+        self.assertFalse(self.board.update_manual("extra", "ATTN"))
+        self.board.sync(self.send)
+        self.assertEqual(len(self.lines), 4)
+        self.lines.clear()
+        self.board.receive("a" * 32, [row(i, "ERR") for i in range(8)])
+        self.board.sync(self.send)
+        self.assertEqual(self.board.sent, {"ERR": 8, "DONE": 0, "RUN": 4, "ATTN": 0})
+        self.assertEqual(len(self.lines), 8)
+        self.lines.clear()
+        self.board.receive("a" * 32, [])
+        self.board.sync(self.send)
+        self.assertEqual(self.board.sent, {"ERR": 0, "DONE": 0, "RUN": 4, "ATTN": 0})
+        self.assertEqual(len(self.lines), 8)
+
+    def test_rejects_invalid_legacy_title_before_mutation(self):
         self.board.receive("a" * 32, [row(1)])
         with self.assertRaises(ValueError):
-            self.board.receive("a" * 32, [row(1, title="Hello\nCLEAR")])
+            self.board.receive("a" * 32, [row(1, title="Hello\nworld")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW H0000001 RUN Hermes"])
+        self.assertEqual(self.lines, ["ROW T1 RUN"])
 
     def test_older_plugin_workers_do_not_add_working_or_finished_rows(self):
         desktop = row(1, "RUN", "Desktop 0000001")
         self.board.receive("a" * 32, [desktop, row(2, "RUN", "Subagent 0000002"),
                                       row(3, "DONE", "Subagent 0000003")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW H0000001 RUN Desktop 0000001"])
+        self.assertEqual(self.lines, ["ROW T1 RUN"])
 
     def test_older_plugin_worker_prompt_reaches_the_board(self):
         self.board.receive("a" * 32, [row(2, "ATTN", "Subagent 0000002")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW H0000002 ATTN Subagent 0000002"])
+        self.assertEqual(self.lines, ["ROW T1 ATTN"])
