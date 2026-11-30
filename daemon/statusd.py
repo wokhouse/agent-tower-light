@@ -5,7 +5,8 @@ Accepts local session updates over HTTP. Sends anonymous state counts and
 bulb commands to the ESP32-C6 over USB serial.
 
 Usage:
-  python3 statusd.py --port /dev/ttyACM0            # flash port on the C6
+  python3 statusd.py --port /dev/ttyACM0          # fixed path
+  python3 statusd.py --usb-serial BOARD_SERIAL    # find the board by USB serial number
   curl localhost:7788/NEW/dfs1                   # add a manual row
   curl localhost:7788/RUN/dfs1                   # set a row's state
   curl localhost:7788/DONE/dfs1                  # count it as done
@@ -34,7 +35,7 @@ import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import unquote
 
 if __package__:
@@ -89,24 +90,36 @@ def restore_board() -> bool:
     return hermes_board.sync(send, reset=True)
 
 
-def serial_loop(port: str) -> None:
+def resolve_usb_port(usb_serial: str) -> str:
+    from serial.tools import list_ports
+
+    paths = [info.device for info in list_ports.comports() if info.serial_number == usb_serial]
+    if len(paths) != 1:
+        raise OSError("no matching port" if not paths else "multiple matching ports")
+    return paths[0]
+
+
+def serial_loop(port: str, *, usb_serial: Optional[str] = None) -> None:
     import serial  # lazy: allow --dry-run without pyserial
 
     while True:
         if ser["port"] is None:
             s = None
+            target = port if usb_serial is None else f"USB serial {usb_serial!r}"
             try:
-                s = serial.Serial(port, 115200, timeout=0, write_timeout=0.5, exclusive=True)
+                if usb_serial is not None:
+                    target = resolve_usb_port(usb_serial)
+                s = serial.Serial(target, 115200, timeout=0, write_timeout=0.5, exclusive=True)
                 time.sleep(2)  # let the firmware finish booting after DTR reset
                 with lock:
                     ser["port"] = s
-                    log.info("opened %s", port)
+                    log.info("opened %s", target)
                     restore_board()
             except Exception as e:
                 if s is not None:
                     with lock:
                         close_port(s)
-                log.warning("cannot start serial connection on %s: %s (retry in 5 s)", port, e)
+                log.warning("cannot start serial connection on %s: %s (retry in 5 s)", target, e)
                 time.sleep(5)
         else:
             with lock:
@@ -238,15 +251,19 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default="/dev/ttyACM0")
+    selection = ap.add_mutually_exclusive_group()
+    selection.add_argument("--port", default="/dev/ttyACM0", help="fixed serial path (default: %(default)s)")
+    selection.add_argument("--usb-serial", help="find the port by USB serial number on each connection")
     ap.add_argument("--http", default="127.0.0.1:7788")
     ap.add_argument("--dry-run", action="store_true", help="run HTTP without opening a serial port")
     args = ap.parse_args()
+    if args.usb_serial is not None and not args.usb_serial.strip():
+        ap.error("--usb-serial requires a nonempty serial number")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if not args.dry_run:
-        t = threading.Thread(target=serial_loop, args=(args.port,), daemon=True)
+        t = threading.Thread(target=serial_loop, args=(args.port,), kwargs={"usb_serial": args.usb_serial}, daemon=True)
         t.start()
     else:
         log.info("dry-run mode: no serial port")
