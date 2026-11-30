@@ -128,6 +128,59 @@ class HermesTransportTest(unittest.TestCase):
         self.assertIs(statusd.ser["port"], second)
         self.assertEqual(self.serial.lines, ["CLEAR"])
 
+    def test_usb_serial_reconnects_at_a_new_path(self):
+        class EndOfCheck(Exception):
+            pass
+
+        def disconnected(size):
+            raise OSError("board unplugged")
+
+        def port(path, number):
+            return SimpleNamespace(device=path, serial_number=number)
+
+        old_path = "/dev/cu.usbmodem1101"
+        new_path = "/dev/cu.usbmodem2101"
+        first_output = SerialRecorder()
+        closed = []
+        first = SimpleNamespace(in_waiting=0, read=disconnected, write=first_output.write,
+                                close=lambda: closed.append(old_path))
+        second = SimpleNamespace(in_waiting=0, read=lambda size: b"", write=self.serial.write)
+        other = port(old_path, "OTHER")
+        enumerations = iter([
+            [port(old_path, "BOARD")],
+            [other],
+            [other, port(new_path, "BOARD"), port("/dev/cu.usbmodem3101", "BOARD")],
+            [other, port(new_path, "BOARD")],
+        ])
+        opened = []
+
+        def open_serial(path, *args, **kwargs):
+            opened.append(path)
+            return {old_path: first, new_path: second}[path]
+
+        def step(seconds):
+            sleeps.append(seconds)
+            if seconds == 5:
+                statusd.hermes_board.update_manual("WORK", "RUN")
+            if statusd.ser["port"] is second or len(sleeps) > 6:
+                raise EndOfCheck
+
+        sleeps = []
+        statusd.ser["port"] = None
+        modules = {
+            "serial": SimpleNamespace(Serial=open_serial),
+            "serial.tools": SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: next(enumerations))),
+        }
+        with patch.dict("sys.modules", modules), \
+             patch.object(statusd, "time", SimpleNamespace(sleep=step)), \
+             self.assertLogs("statusd", level="WARNING"), self.assertRaises(EndOfCheck):
+            statusd.serial_loop("unused-fixed-path", usb_serial="BOARD")
+        self.assertEqual(opened, [old_path, new_path])
+        self.assertEqual(closed, [old_path])
+        self.assertEqual(sleeps, [2, 1, 5, 5, 2, 1])
+        self.assertEqual(first_output.lines, ["CLEAR"])
+        self.assertEqual(self.serial.lines, ["CLEAR", "ROW T1 RUN"])
+
     def test_manual_attention_can_repeat_without_a_new_slot(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=3)
         self.addCleanup(conn.close)

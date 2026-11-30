@@ -42,6 +42,8 @@ After the flash, start the service again if you stopped it.
 
 ## Hermes setup
 
+For macOS, see the [macOS setup guide](docs/macos.md). The commands below are for Linux.
+
 ### Upgrade an existing install
 
 The USB privacy update needs no firmware flash. Update the checkout first.

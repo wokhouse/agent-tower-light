@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>net.fungj.agent-status-light</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/PATH/TO/agent-tower-light/.venv/bin/python</string>
+        <string>/ABSOLUTE/PATH/TO/agent-tower-light/daemon/statusd.py</string>
+        <string>--usb-serial</string>
+        <string>BOARD_USB_SERIAL</string>
+        <string>--http</string>
+        <string>127.0.0.1:7788</string>
+    </array>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/HOME/Library/Logs/agent-status-light.log</string>
+</dict>
+</plist>
