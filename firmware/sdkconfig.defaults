@@ -6,6 +6,16 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # end of Partition Table
 
 #
+# Console: the board has no USB-UART bridge, so native USB-Serial/JTAG is the
+# only console. It must be the PRIMARY console, not the secondary one: the
+# secondary path is output-only, which leaves stdin bound to UART0 and fgets()
+# returns EOF immediately (CONFIG_ESP_CONSOLE_SECONDARY help text, IDF v5.5).
+#
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# end of Console
+
+#
 # Zigbee
 #
 CONFIG_ZB_ENABLED=y

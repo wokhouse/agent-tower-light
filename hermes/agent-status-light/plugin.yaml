@@ -1,0 +1,13 @@
+name: agent-status-light
+version: 0.1.0
+description: Send Hermes session states to the local status display.
+author: Jade Fung
+provides_hooks:
+  - on_session_open
+  - pre_llm_call
+  - on_session_end
+  - on_human_input_request
+  - on_human_input_resolved
+  - on_session_finalize
+  - on_session_reset
+  - on_session_delete

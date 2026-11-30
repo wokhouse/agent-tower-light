@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Pixel-accurate mockups of the status board (colour design).
-
-Ports display.c (320x172 landscape, 1-bit bits + per-row colour band, 2x 5x7
-font, lightbulb glyph top-right) to Python. Same glyph blit, same icon, same
-row layout and colours. Output: PNGs at 4x nearest-neighbour scale.
+"""Render LCD tower previews with the firmware's geometry, colors, and font.
 
 Usage: python3 tools/render_states.py [outdir]
 """
@@ -13,243 +9,125 @@ import sys
 import zlib
 from pathlib import Path
 
-DISP_W, DISP_H = 320, 172
-SCALE = 4  # PNG upscale, separate from the on-screen font scale
 
-FONTSRC = Path(__file__).resolve().parent.parent / "firmware" / "main" / "font5x7.h"
+FIRMWARE = Path(__file__).resolve().parents[1] / "firmware" / "main"
+LAYOUT = (FIRMWARE / "display.c").read_text()
+SCALE = 4
 
-# Copied from display.c; keep in sync.
-COL_BG, COL_WHITE, COL_BLUE, COL_GREEN, COL_RED = range(5)
-PALETTE = {
-    COL_BG: (0, 0, 0),
-    COL_WHITE: (235, 235, 235),
-    COL_BLUE: (0, 140, 255),
-    COL_GREEN: (0, 230, 110),
-    COL_RED: (255, 60, 40),
-}
 
-BULB_GLYPH = [
-    "..#####..",
-    ".#.....#.",
-    "#.......#",
-    "#.......#",
-    "#.......#",
-    ".#.....#.",
-    "..#####..",
-    "...#.#...",
-    "...###...",
-    "....#....",
-]
-BULB_W, BULB_H = 9, 10
-ICON_SCALE = 2
-ICON_X, ICON_Y = DISP_W - BULB_W * ICON_SCALE - 6, 1
+def dimension(name):
+    match = re.search(rf"^#define TOWER_{name} (\d+)$", LAYOUT, re.MULTILINE)
+    assert match, name
+    return int(match[1])
 
-TEXT_SCALE = 2
-ROW_Y0, ROW_STEP = 28, 18
 
-# state -> (marker, colour); mirrors session_rank order in the firmware
-STATE = {
-    "done": ("+", COL_WHITE),
-    "err": ("x", COL_RED),
-    "attn": ("!", COL_GREEN),
-    "run": (">", COL_BLUE),
-    "idle": (".", COL_WHITE),
-}
+def expand_rgb565(r, g, b):
+    return ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))
+
+
+def color(name):
+    match = re.search(rf"^#define TOWER_{name} RGB565\((\d+), (\d+), (\d+)\)$", LAYOUT, re.MULTILINE)
+    assert match, name
+    r, g, b = [int(value) for value in match.groups()]
+    return expand_rgb565(r >> 3, g >> 2, b >> 3)
+
+
+W, H = dimension("W"), dimension("H")
+MARGIN, GAP = dimension("MARGIN"), dimension("GAP")
+BAND_H, COUNT_SCALE = dimension("BAND_H"), dimension("COUNT_SCALE")
+LENS_EDGE_PCT = dimension("LENS_EDGE_PCT")
+BG = color("BG")
+ACTIVE = tuple(color(name) for name in ("RED", "GREEN", "BLUE"))
+DIM = (color("OFF"),) * len(ACTIVE)
+corners = re.search(r"corner_inset\[\] = \{([^}]+)\}", LAYOUT)
+assert corners
+CORNER_INSET = tuple(int(n) for n in corners[1].split(","))
+
+
+def lens_row(rgb):
+    width = W - 2 * MARGIN
+    span = 100 * width**2
+    channels = (rgb[0] >> 3, rgb[1] >> 2, rgb[2] >> 3)
+    row = []
+    for x in range(width):
+        level = span - (100 - LENS_EDGE_PCT) * (2 * x + 1 - width)**2
+        row.append(expand_rgb565(*[(value * level + span // 2) // span for value in channels]))
+    return row
 
 
 def load_font():
-    text = FONTSRC.read_text()
-    rows = re.findall(r"\{([^{}]*)\}", text)
-    font = []
-    for row in rows:
-        vals = [int(v, 0) for v in re.findall(r"0[xX][0-9a-fA-F]+|\d+", row)]
-        if len(vals) == 5:
-            font.append(vals)
-    assert len(font) == 95, f"expected 95 glyphs, got {len(font)}"
+    text = (FIRMWARE / "font5x7.h").read_text()
+    font = [tuple(int(v, 0) for v in re.findall(r"0[xX][0-9a-fA-F]+|\d+", row))
+            for row in re.findall(r"\{([^{}]*)\}", text)]
+    assert len(font) == 95 and all(len(glyph) == 5 for glyph in font)
     return font
 
 
 class Screen:
     def __init__(self):
+        self.fb = [[BG] * W for _ in range(H)]
         self.font = load_font()
-        self.fb = [[COL_BG] * DISP_W for _ in range(DISP_H)]
+        self.counts = (0, 0, 0)
 
-    def fb_set(self, x, y, col):
-        if 0 <= x < DISP_W and 0 <= y < DISP_H:
-            self.fb[y][x] = col
+    def tower(self, states):
+        states = list(states)
+        self.counts = (states.count("attn") + states.count("err"), states.count("done"), states.count("run"))
+        for band, count in enumerate(self.counts):
+            self._draw_band(band, count)
 
-    def blit_glyph(self, x, y, c, scale, col):
-        if not (32 <= ord(c) <= 126):
-            c = "?"
-        glyph = self.font[ord(c) - 32]
-        for col_i in range(5):
-            for row in range(7):
-                on = (glyph[col_i] >> row) & 1
-                for sx in range(scale):
-                    for sy in range(scale):
-                        self.fb_set(x + col_i * scale + sx, y + row * scale + sy, col if on else COL_BG)
-
-    def draw_text(self, x, y, s, scale, col):
-        cx = x
-        for ch in s:
-            for sy in range(7 * scale):
-                for sx in range(6 * scale):
-                    self.fb_set(cx + sx, y + sy, COL_BG)
-            self.blit_glyph(cx, y, ch, scale, col)
-            cx += 6 * scale
-            if cx > DISP_W - 6 * scale:
-                break
-
-    def draw_bulb(self, linked):
-        for r in range(BULB_H):
-            for c in range(BULB_W):
-                if BULB_GLYPH[r][c] == "#":
-                    for sy in range(ICON_SCALE):
-                        for sx in range(ICON_SCALE):
-                            self.fb_set(ICON_X + c * ICON_SCALE + sx, ICON_Y + r * ICON_SCALE + sy, COL_WHITE)
-        if not linked:
-            for i in range(-1, BULB_W + 2):
-                px = ICON_X + i * ICON_SCALE
-                py = ICON_Y + (BULB_H + 1 - i) * ICON_SCALE
-                for sy in range(ICON_SCALE):
-                    for sx in range(ICON_SCALE):
-                        self.fb_set(px + sx, py + sy, COL_WHITE)
-
-    def board(self, rows, linked, icon_visible=True, marker_override=None,
-              usage="24h 1.4M tok 41 t/s"):
-        if icon_visible:
-            self.draw_bulb(linked)
-        if usage:
-            self.draw_text(6, 1, usage, 1, COL_WHITE)
-        y = ROW_Y0
-        for idx, (st, title) in enumerate(rows):
-            if y + 7 * TEXT_SCALE > DISP_H:
-                break
-            marker, col = STATE[st]
-            if marker_override and idx in marker_override:
-                marker = marker_override[idx]
-            self.draw_text(6, y, f"{marker} {title}", TEXT_SCALE, col)
-            y += ROW_STEP
+    def _draw_band(self, band, count):
+        start = MARGIN + band * (BAND_H + GAP)
+        base = ACTIVE[band] if count else DIM[band]
+        r, g, b = base
+        fill = lens_row(base) if count else [base] * (W - 2 * MARGIN)
+        ink = expand_rgb565(((r >> 3) + 2) // 5, ((g >> 2) + 2) // 5, ((b >> 3) + 2) // 5) if count else BG
+        label = str(count)
+        text_w = (len(label) * 6 - 1) * COUNT_SCALE
+        text_x = (W - text_w) // 2
+        text_start = (BAND_H - 7 * COUNT_SCALE) // 2
+        for y in range(BAND_H):
+            edge = min(y, BAND_H - 1 - y)
+            corner = CORNER_INSET[edge] if edge < len(CORNER_INSET) else 0
+            inset = MARGIN + corner
+            row = self.fb[start + y]
+            row[inset:W - inset] = fill[corner:len(fill) - corner]
+            dy = y - text_start
+            if not 0 <= dy < 7 * COUNT_SCALE:
+                continue
+            mask = 1 << (dy // COUNT_SCALE)
+            for i, digit in enumerate(label):
+                for column, bits in enumerate(self.font[ord(digit) - 32]):
+                    if bits & mask:
+                        x = text_x + (6 * i + column) * COUNT_SCALE
+                        row[x:x + COUNT_SCALE] = [ink] * COUNT_SCALE
 
     def png(self):
-        W, H = DISP_W * SCALE, DISP_H * SCALE
-        raw = []
-        for y in range(DISP_H):
-            row = b"".join(bytes(PALETTE[c]) * SCALE for c in self.fb[y])
-            raw.extend(b"\x00" + row for _ in range(SCALE))
-        raw = b"".join(raw)
+        raw = bytearray()
+        for row in self.fb:
+            scanline = b"\x00" + b"".join(bytes(rgb) * SCALE for rgb in row)
+            raw.extend(scanline * SCALE)
 
-        def chunk(tag, data):
-            c = struct.pack(">I", len(data)) + tag + data
-            return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        def chunk(tag, body):
+            return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
 
         return (b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", W * SCALE, H * SCALE, 8, 2, 0, 0, 0))
                 + chunk(b"IDAT", zlib.compress(raw, 9))
                 + chunk(b"IEND", b""))
-
-
-# Demo content; order mirrors the firmware sort (err, attn, run, done, idle).
-ROWS = [
-    ("err", "dfs-model build failed"),
-    ("attn", "approve the entry"),
-    ("run", "weekly slate scan"),
-    ("done", "verify claim 61.27"),
-    ("idle", "main"),
-]
-
-
-def gif_bytes(frames, scale=2, delay_ms=300):
-    """Animated GIF89a, hand-encoded (no PIL). Uncompressed LZW: clear code
-    before every literal keeps the encoder this small."""
-    W, H = DISP_W * scale, DISP_H * scale
-    gct = b"".join(bytes(PALETTE[c]) for c in range(5)) + b"\x00" * 9  # pad to 8
-
-    def pack_codes(codes):
-        # LSB-first bit packing, 9 bits per code
-        data = bytearray()
-        acc, nbits = 0, 0
-        for code in codes:
-            for b in range(9):
-                acc |= ((code >> b) & 1) << nbits
-                nbits += 1
-                if nbits == 8:
-                    data.append(acc)
-                    acc, nbits = 0, 0
-        if nbits:
-            data.append(acc)
-        return bytes(data)
-
-    def lzw(fb):
-        raw = bytearray()
-        for y in range(DISP_H):
-            for _ in range(scale):
-                for x in range(DISP_W):
-                    for _ in range(scale):
-                        raw.append(fb[y][x])
-        codes = []
-        i = 0
-        while i < len(raw):
-            codes.append(256)  # clear
-            codes.extend(raw[i:i + 250])
-            i += 250
-        codes.append(257)  # end of data
-        packed = pack_codes(codes)
-        out = bytearray([8])  # LZW minimum code size
-        for i in range(0, len(packed), 255):
-            chunk = packed[i:i + 255]
-            out.append(len(chunk))
-            out.extend(chunk)
-        out.append(0)
-        return bytes(out)
-
-    out = bytearray(b"GIF89a")
-    out += struct.pack("<HH", W, H) + bytes([0x82, 0, 0]) + gct
-    out += bytes([0x21, 0xFF, 0x0B]) + b"NETSCAPE2.0" + bytes([3, 1, 0, 0, 0])
-    for fb in frames:
-        out += bytes([0x21, 0xF9, 4, 0x04]) + struct.pack("<H", delay_ms // 10) + bytes([0, 0])
-        out += bytes([0x2C]) + struct.pack("<HHHH", 0, 0, W, H) + bytes([0])
-        out += lzw(fb)
-    out += bytes([0x3B])
-    return bytes(out)
 
 
 def main():
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
     outdir.mkdir(parents=True, exist_ok=True)
-
-    s = Screen()
-    s.board(ROWS, linked=True)
-    p = outdir / "board_color_linked.png"
-    p.write_bytes(s.png())
-    print(p)
-
-    s = Screen()
-    s.board(ROWS, linked=False)  # pairing: icon shown (blink-on frame)
-    p = outdir / "board_color_pairing.png"
-    p.write_bytes(s.png())
-    print(p)
-
-    s = Screen()
-    s.board(ROWS, linked=False, icon_visible=False)  # blink-off frame
-    p = outdir / "board_color_pairing_off.png"
-    p.write_bytes(s.png())
-    print(p)
-
-    # Animated loop: exactly the firmware's 300 ms marker timer.
-    SPIN = "|/-\\"  # same four frames as SPIN_CH in display.c
-    run_i = [i for i, (st, _) in enumerate(ROWS) if st == "run"]
-    attn_i = [i for i, (st, _) in enumerate(ROWS) if st == "attn"]
-    frames = []
-    for f in range(4):
-        s = Screen()
-        ov = {i: SPIN[f & 3] for i in run_i}
-        ov.update({i: ("!" if (f >> 1) & 1 else " ") for i in attn_i})
-        s.board(ROWS, linked=True, marker_override=ov)
-        frames.append(s.fb)
-    p = outdir / "board_anim.gif"
-    p.write_bytes(gif_bytes(frames))
-    print(p)
+    for name, states in (
+        ("tower_active", ["attn", "err", "done", "run", "run", "run"]),
+        ("tower_idle", []),
+    ):
+        screen = Screen()
+        screen.tower(states)
+        path = outdir / f"{name}.png"
+        path.write_bytes(screen.png())
+        print(path)
 
 
 if __name__ == "__main__":

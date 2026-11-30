@@ -26,6 +26,8 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs_flash.h"
 
@@ -56,8 +58,7 @@ static volatile uint16_t g_alert_ms    = ALERT_MS;
  * The zigbee lock is held nowhere around these globals: the serial task writes,
  * esp_timer callbacks read. Every field is an aligned u8/u16 (single lbu/sh on
  * RV32), each is range-checked on both paths, and a mixed old/new tuple across
- * fields is harmless, so a lock would cost more than it buys. volatile keeps the
- * same honest style as g_bulb_bound/g_join_open below. */
+ * fields is harmless. */
 typedef struct { uint16_t mireds, ms; uint8_t level, hue, sat; } cfg_t;
 static cfg_t g_last_saved = { .mireds = BASE_MIREDS, .ms = ALERT_MS,
                               .level = BASE_LEVEL, .hue = HUE_RED, .sat = SAT_FULL };
@@ -123,7 +124,6 @@ static long parse_int(const char *tok)
 }
 
 static volatile bool      g_bulb_bound = false;
-static volatile bool      g_join_open  = false;
 static esp_timer_handle_t g_retry_timer = NULL;
 static esp_timer_handle_t g_apply_timer = NULL;
 static esp_timer_handle_t g_red_timer   = NULL;
@@ -167,19 +167,13 @@ static void send_alert(uint16_t transition_ds)
 
 /* ---------------- Session table ---------------------------------------------
  * The light mirrors several agent sessions at once. NEW adds one; state
- * commands carry its id. The array is kept in display order: finished
- * sessions float to the top (most recent finish first), then needs-you,
- * then running in arrival order. */
+ * commands carry its id. ROWS reports the result in priority order. */
 
 #define ASL_LEGACY_ID "main" /* bare RUN/DONE/ATTN act on this id */
 
 static asl_session_t g_sessions[ASL_MAX_SESSIONS];
 static int           g_nsessions;
 static uint32_t      g_seq;
-
-/* Token telemetry for the header row, pushed by the daemon via USAGE. */
-static uint32_t g_tokens24;
-static uint16_t g_rate_x10;
 
 static asl_session_t *session_find(const char *id)
 {
@@ -264,9 +258,18 @@ static void session_drop(const char *id)
     g_nsessions--;
 }
 
-/* The bulb mirrors the whole table: off when empty, red solid while any
- * session is in error, white baseline otherwise. ATTN events take the
- * attention_flash path instead. */
+/* Idle rows stay visible without keeping the bulb on. */
+static bool any_non_idle(void)
+{
+    for (int i = 0; i < g_nsessions; i++) {
+        if (g_sessions[i].st != ST_IDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The bulb holds red if a row failed and white for other non-idle rows. */
 static bool any_error(void)
 {
     for (int i = 0; i < g_nsessions; i++) {
@@ -283,7 +286,7 @@ static void bulb_apply(void)
         return;
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (g_nsessions == 0) {
+    if (!any_non_idle()) {
         send_off();
     } else if (any_error()) {
         send_on_base();
@@ -304,7 +307,7 @@ static void red_restore_cb(void *arg)
         return;
     }
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (g_nsessions == 0) {
+    if (!any_non_idle()) {
         send_off();
     } else if (any_error()) {
         send_alert(3); /* an error row is live: back to the alert color, not white */
@@ -334,12 +337,9 @@ static void attention_flash(void)
     esp_timer_start_once(g_red_timer, (uint64_t)g_alert_ms * 1000);
 }
 
-/* Repaint the LCD from current globals. Safe from any task (display_render
- * locks internally). */
 static void render_screen(void)
 {
-    display_render(g_sessions, g_nsessions, g_bulb_bound, g_join_open,
-                   g_tokens24, g_rate_x10);
+    display_render(display_count(g_sessions, g_nsessions));
 }
 
 /* Re-assert the bulb state from a timer context (safe with the lock). */
@@ -398,8 +398,7 @@ static void zdo_bind_bulb(uint16_t dst_short_addr, uint8_t dst_ep)
     ezb_zdo_bind_req(&bind_req);
 
     g_bulb_bound = true;
-    apply_deferred(1000 * 1000); /* let the binds land, then show current state */
-    render_screen();
+    apply_deferred(1000 * 1000); /* let the binds land, then apply the current bulb state */
 }
 
 static void zdo_match_result_cb(const ezb_zdo_match_desc_req_result_t *result, void *user_ctx)
@@ -472,6 +471,11 @@ static char *next_tok(char **pp)
     return start;
 }
 
+static const char *const state_names[] = {
+    [ST_IDLE] = "IDLE", [ST_RUN] = "RUN", [ST_DONE] = "DONE",
+    [ST_ATTN] = "ATTN", [ST_ERR] = "ERR",
+};
+
 static void handle_line(char *line)
 {
     /* only the command word is case-folded; session titles keep their case */
@@ -487,20 +491,36 @@ static void handle_line(char *line)
     }
 
     bool is_new  = strcmp(cmd, "NEW") == 0;
+    bool is_row  = strcmp(cmd, "ROW") == 0;
     bool is_run  = strcmp(cmd, "RUN") == 0;
     bool is_done = strcmp(cmd, "DONE") == 0;
     bool is_attn = strcmp(cmd, "ATTN") == 0;
     bool is_err  = strcmp(cmd, "ERR") == 0;
     bool is_drop = strcmp(cmd, "DROP") == 0;
 
-    if (is_new || is_run || is_done || is_attn || is_err || is_drop) {
+    if (is_new || is_row || is_run || is_done || is_attn || is_err || is_drop) {
         char *rid   = next_tok(&rest);
         char  id[ASL_ID_LEN + 1];
         snprintf(id, sizeof(id), "%s", rid ? rid : ASL_LEGACY_ID);
         for (char *p = id; *p; p++) {
             *p = (char)toupper((unsigned char)*p);
         }
-        if (is_new) {
+        if (is_new || is_row) {
+            agent_state_t state = ST_RUN;
+            if (is_row) {
+                const char *name = next_tok(&rest);
+                int index = ST_IDLE;
+                for (; name && index <= ST_ERR; index++) {
+                    if (strcmp(name, state_names[index]) == 0) {
+                        break;
+                    }
+                }
+                if (!rid || strlen(rid) > ASL_ID_LEN || !name || index > ST_ERR) {
+                    ESP_LOGW(TAG, "ROW wants: <id> <IDLE|RUN|DONE|ATTN|ERR> <title>");
+                    return;
+                }
+                state = (agent_state_t)index;
+            }
             char *title = rest;
             while (*title == ' ' || *title == '\t') {
                 title++;
@@ -509,8 +529,14 @@ static void handle_line(char *line)
             while (n && (title[n - 1] == '\n' || title[n - 1] == '\r' || title[n - 1] == ' ')) {
                 title[--n] = '\0';
             }
-            session_touch(id, ST_RUN, title);
-            bulb_apply();
+            asl_session_t *previous = session_find(id);
+            bool enters_attention = state == ST_ATTN && (!previous || previous->st != ST_ATTN);
+            session_touch(id, state, title);
+            if (enters_attention) {
+                attention_flash();
+            } else if (state != ST_ATTN) {
+                bulb_apply();
+            }
         } else if (is_drop) {
             session_drop(id);
             bulb_apply();
@@ -528,14 +554,8 @@ static void handle_line(char *line)
         bulb_apply();
         render_screen();
     } else if (strcmp(cmd, "USAGE") == 0) {
-        char *a = next_tok(&rest), *b = next_tok(&rest);
-        long  t = a ? strtol(a, NULL, 10) : -1;
-        long  r = b ? strtol(b, NULL, 10) : -1;
-        if (t >= 0 && r >= 0) {
-            g_tokens24 = (uint32_t)t;
-            g_rate_x10 = (uint16_t)(r > 65535 ? 65535 : r);
-            render_screen();
-        }
+        // Older daemons still send token totals. The tower does not show them.
+        return;
     } else if (strcmp(cmd, "WHITE") == 0) {
         if (g_bulb_bound) {
             esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -581,31 +601,65 @@ static void handle_line(char *line)
         esp_zigbee_lock_acquire(portMAX_DELAY);
         ezb_bdb_open_network(180);
         esp_zigbee_lock_release();
-        g_join_open = true;
-        render_screen();
         ESP_LOGI(TAG, "Network open for joining: 180 s");
     } else if (strcmp(cmd, "SCAN") == 0) {
         esp_zigbee_lock_acquire(portMAX_DELAY);
         g_bulb_bound = false;
         zdo_find_bulb();
         esp_zigbee_lock_release();
+    } else if (strcmp(cmd, "ROWS") == 0) {
+        for (int i = 0; i < g_nsessions; i++) {
+            const asl_session_t *s = &g_sessions[i];
+            ESP_LOGI(TAG, "ROW %s %s %s", s->id, state_names[s->st], s->title);
+        }
+        tower_counts_t counts = display_count(g_sessions, g_nsessions);
+        ESP_LOGI(TAG, "TOWER attention=%u done=%u working=%u",
+                 (unsigned)counts.band[TOWER_ATTENTION], (unsigned)counts.band[TOWER_DONE],
+                 (unsigned)counts.band[TOWER_WORKING]);
+        ESP_LOGI(TAG, "BACKLIGHT %u%%", display_backlight_percent());
+        ESP_LOGI(TAG, "ROWS %d", g_nsessions);
     } else if (strcmp(cmd, "HELP") == 0) {
         ESP_LOGI(TAG, "Commands: NEW <id> <title> | RUN|DONE|ATTN|ERR <id> | DROP <id> | CLEAR "
-                       "| USAGE <tok24h> <rate_x10> | WHITE | CT<mired> | LVL<0-254> "
-                       "| ALERT <hue> <sat> <ms> | PAIR | SCAN");
+                       "| ROW <id> <state> <title> | ROWS | USAGE <tok24h> <rate_x10> "
+                       "| WHITE | CT<mired> | LVL<0-254> | ALERT <hue> <sat> <ms> | PAIR | SCAN");
     } else {
         ESP_LOGW(TAG, "Unknown command: %s", cmd);
     }
+}
+
+/* Native USB-Serial/JTAG is the board's only console (see sdkconfig.defaults).
+ * The console VFS defaults to non-blocking reads, which make fgets() return EOF
+ * the moment the RX FIFO is empty and would kill serial_task at boot. Installing
+ * the interrupt-driven driver and pointing the VFS at it gives stdin blocking,
+ * character-at-a-time reads (driver/usb_serial_jtag.h, IDF v5.5). */
+static void serial_init(void)
+{
+    usb_serial_jtag_driver_config_t cfg = {
+        .rx_buffer_size = 1024,
+        .tx_buffer_size = 1024,
+    };
+    esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "USB-Serial/JTAG driver install failed: %s", esp_err_to_name(err));
+        return;
+    }
+    usb_serial_jtag_vfs_use_driver();
+    ESP_LOGI(TAG, "Serial commands on USB-Serial/JTAG (blocking driver)");
 }
 
 static void serial_task(void *arg)
 {
     (void)arg;
     char line[128];
-    while (fgets(line, sizeof(line), stdin) != NULL) {
-        handle_line(line);
+    for (;;) {
+        if (fgets(line, sizeof(line), stdin) != NULL) {
+            handle_line(line);
+        } else {
+            /* Blocking reads only fail here on a real error; keep the task
+             * alive and retry instead of dropping the command channel. */
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
-    vTaskDelete(NULL);
 }
 
 /* ---------------- Zigbee signal handling ------------------------------------ */
@@ -637,11 +691,9 @@ static bool signal_handler(const ezb_app_signal_t *app_signal)
                      ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
             /* open the network for bulb joins and keep retrying discovery */
             ezb_bdb_open_network(180);
-            g_join_open = true;
             if (g_retry_timer != NULL) {
                 esp_timer_start_once(g_retry_timer, 2 * 1000 * 1000);
             }
-            render_screen();
         } else {
             ESP_LOGW(TAG, "Network formation failed (0x%02x)", status);
         }
@@ -717,6 +769,7 @@ void app_main(void)
     render_screen();
 
     ESP_LOGI(TAG, "agent-status-light pass 4: session board + bulb baseline");
+    serial_init();
     xTaskCreate(zigbee_task, "Zigbee_main", 4096, NULL, 5, NULL);
     xTaskCreate(serial_task, "serial_cmd", 4096, NULL, 6, NULL);
 }

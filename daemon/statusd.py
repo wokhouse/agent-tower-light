@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""statusd: host-side daemon for agent-status-light.
+"""statusd: host-side daemon for agent-tower-light.
 
 Exposes a tiny HTTP endpoint. Agent hooks (or you) GET a state name; the
 daemon writes it as one line to the ESP32-C6 over USB serial. The firmware
@@ -12,7 +12,7 @@ Usage:
   curl localhost:7788/DONE/dfs1                  # finished: floats to top
   curl localhost:7788/ATTN/dfs1                  # needs you: bulb flashes the alert color
   curl localhost:7788/DROP/dfs1                  # remove a session
-  curl localhost:7788/CLEAR                      # remove all sessions
+  curl localhost:7788/CLEAR                      # clear manual rows and restore live Hermes rows
   curl localhost:7788/RUN                        # bare form: acts on id "main"
   curl localhost:7788/IDLE
   curl localhost:7788/WHITE   # re-apply the white baseline
@@ -32,11 +32,13 @@ daemon keeps a short history per session, computes the all-session 24 h
 total and a sliding 2-minute tokens/s rate, and refreshes USAGE every 30 s.
 A cumulative value that drops is treated as a session restart (new baseline).
 
-States are re-sent after a serial reconnect, so replugging the cable or
-restarting this daemon does not lose the current light state.
+The daemon sends recent commands and current Hermes rows after a serial
+reconnect. A daemon restart clears its in-memory history. Active Hermes
+plugins send fresh snapshots.
 """
 
 import argparse
+import json
 import logging
 import threading
 import time
@@ -45,14 +47,20 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from urllib.parse import unquote
 
+if __package__:
+    from .hermes_board import HermesBoard
+else:
+    from hermes_board import HermesBoard
+
 VALID = {"NEW", "RUN", "DONE", "ATTN", "ERR", "TOK", "DROP", "CLEAR", "IDLE",
          "WHITE", "CT", "LVL", "ALERT", "PAIR", "SCAN", "HELP"}
 
 log = logging.getLogger("statusd")
 
 replay: list[str] = []  # state-carrying lines, in order; re-sent after a reconnect
-lock = threading.Lock()
+lock = threading.RLock()
 ser: dict[str, Any] = {"port": None}
+hermes_board = HermesBoard()
 
 USAGE_WINDOW = 24 * 3600
 RATE_WINDOW = 120
@@ -143,22 +151,80 @@ def serial_loop(port: str) -> None:
     while True:
         if ser["port"] is None:
             try:
-                ser["port"] = serial.Serial(port, 115200, timeout=1)
-                log.info("opened %s", port)
+                s = serial.Serial(port, 115200, timeout=0, write_timeout=0.5, exclusive=True)
                 time.sleep(2)  # let the firmware finish booting after DTR reset
                 with lock:
-                    lines = list(replay)
-                for line in lines:
-                    send(line)  # restore the board and baseline after a reconnect
+                    ser["port"] = s
+                    log.info("opened %s", port)
+                    if send("CLEAR") and all(send(line) for line in replay):
+                        hermes_board.sync(send, reset=True)
             except Exception as e:
                 log.warning("cannot open %s: %s (retry in 5 s)", port, e)
                 time.sleep(5)
         else:
+            with lock:
+                s = ser["port"]
+                if s is not None:
+                    try:
+                        s.read(min(s.in_waiting, 4096))
+                    except OSError as e:
+                        log.warning("serial device disconnected: %s", e)
+                        s.close()
+                        ser["port"] = None
+                    else:
+                        hermes_board.sync(send)
             time.sleep(1)
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 2
+
+    def _local_hermes_client(self):
+        return self.client_address[0] == "127.0.0.1" and self.headers.get("Origin") is None
+
+    def do_POST(self):
+        if self.path != "/hermes":
+            self.send_error(404)
+            return
+        if not self._local_hermes_client():
+            self.send_error(403)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_error(415)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048:
+                raise ValueError("invalid snapshot size")
+            self.connection.settimeout(1)
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("invalid snapshot")
+            with lock:
+                hermes_board.receive(data.get("source"), data.get("rows"))
+                hermes_board.sync(send)
+        except (ValueError, TimeoutError, RecursionError):
+            self.send_error(400, "Invalid Hermes snapshot")
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
+        if self.path == "/hermes":
+            if not self._local_hermes_client():
+                self.send_error(403)
+                return
+            with lock:
+                body = json.dumps({
+                    "serial_connected": ser["port"] is not None,
+                    "desired": [row.as_dict() for row in hermes_board.desired().values()],
+                    "sent": [row.as_dict() for row in hermes_board.sent.values()],
+                }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         # keep session titles as typed; only command words are upper-case
         parts = [unquote(p) for p in self.path.strip("/").split("/") if p]
         cmd = parts[0].upper() if parts else ""
@@ -221,10 +287,11 @@ class Handler(BaseHTTPRequestHandler):
         elif cmd in ("RUN", "DONE", "ATTN", "ERR", "DROP"):
             if len(parts) >= 2:
                 line = f"{cmd} {parts[1].upper()}"
-        remember(line)
-        ok = send(line)
-        if not ok and cmd in {"RUN", "DONE", "ATTN", "IDLE", "NEW"}:
-            send(line)  # one retry after serial_loop may have reopened
+        with lock:
+            remember(line)
+            ok = send(line)
+            if ok and cmd in {"CLEAR", "IDLE"}:
+                hermes_board.sync(send, reset=True)
         self.send_response(200 if ok else 503)
         self.end_headers()
         self.wfile.write((f"{line} -> {'serial' if ok else 'no serial device'}\n").encode())

@@ -1,177 +1,272 @@
-// ST7789 status screen. See display.h for the pin map and framebuffer format.
-// Direct push, no LVGL: redraw happens only on state/bulb/pairing changes, so
-// a 640-byte-per-row synchronous push is fine.
-#include <string.h>
+// Three-band status tower for the ST7789 panel.
 #include <stdio.h>
+#include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_st7789.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 
 #include "display.h"
 #include "font5x7.h"
 
 static const char *TAG = "display";
 
-#define DISP_W 320               // landscape long edge
-#define DISP_H 172               // landscape short edge
-#define FB_COLS (DISP_W / 8)     // bytes per framebuffer row
+#define TOWER_W 172
+#define TOWER_H 320
+#define TOWER_MARGIN 8
+#define TOWER_GAP 8
+#define TOWER_BAND_H 96
+#define TOWER_COUNT_SCALE 9
+#define TOWER_LENS_EDGE_PCT 74
+#define LCD_RAM_W 240
+#define LCD_PCLK_HZ (12 * 1000 * 1000)
+#define TRANSFER_ROWS 8
+#define BACKLIGHT_DIM_PCT 20
+#define BACKLIGHT_BRIGHT_PCT 50
+#define BACKLIGHT_DUTY_STEPS (1u << LEDC_TIMER_10_BIT)
 
-static uint8_t s_fb[DISP_H][FB_COLS];
+#define RGB565(r, g, b) ((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
+#define TOWER_BG RGB565(0, 0, 0)
+#define TOWER_RED RGB565(209, 59, 39)
+#define TOWER_GREEN RGB565(41, 151, 88)
+#define TOWER_BLUE RGB565(61, 136, 197)
+#define TOWER_OFF RGB565(67, 70, 74)
+
+static const uint16_t band_on[TOWER_BANDS] = {TOWER_RED, TOWER_GREEN, TOWER_BLUE};
+static const uint8_t corner_inset[] = {6, 4, 3, 2, 1, 1};
+
+_Static_assert(2 * TOWER_MARGIN + TOWER_BANDS * TOWER_BAND_H + (TOWER_BANDS - 1) * TOWER_GAP == TOWER_H,
+               "tower bands must fit the panel");
+
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_transfer_done;
+static DMA_ATTR uint16_t s_pixels[TRANSFER_ROWS * LCD_RAM_W];
+static uint16_t s_lens[TOWER_BANDS][TOWER_W - 2 * TOWER_MARGIN];
+static bool s_drawn;
+static tower_counts_t s_last;
 
-// Color code by state (user spec): white = idle/finished, blue = running,
-// green = needs attention, red = error. The framebuffer stays 1 bit; the
-// colour lives per pixel-ROW (s_rowcolor), since every text row and the icon
-// occupy a single-colour band.
-enum {
-    COL_BG = 0,
-    COL_WHITE,
-    COL_BLUE,
-    COL_GREEN,
-    COL_RED,
-};
-static const uint16_t s_palette[] = {
-    [COL_BG]    = 0x0000,
-    [COL_WHITE] = (0xEB << 8) | (0xEB << 3) | 0xEB, // rgb565(235,235,235)
-    [COL_BLUE]  = (0x00 << 8) | (0x8C << 3) | 0xFF, // rgb565(0,140,255)
-    [COL_GREEN] = (0x00 << 8) | (0xE6 << 3) | 0x6E, // rgb565(0,230,110)
-    [COL_RED]   = (0xFF << 8) | (0x3C << 3) | 0x28, // rgb565(255,60,40)
-};
-static uint8_t s_rowcolor[DISP_H];
-
-static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
+tower_counts_t display_count(const asl_session_t *sessions, int count)
 {
-    return ((uint16_t)r & 0xF8) << 8 | ((uint16_t)g & 0xFC) << 3 | ((uint16_t)b >> 3);
+    tower_counts_t counts = {0};
+    for (int i = 0; i < count; i++) {
+        switch (sessions[i].st) {
+        case ST_ATTN:
+        case ST_ERR:
+            counts.band[TOWER_ATTENTION]++;
+            break;
+        case ST_DONE:
+            counts.band[TOWER_DONE]++;
+            break;
+        case ST_RUN:
+            counts.band[TOWER_WORKING]++;
+            break;
+        case ST_IDLE:
+            break;
+        }
+    }
+    return counts;
 }
 
-// ---------------------------------------------------------------- framebuffer
-
-static inline void fb_set(int x, int y, bool on)
+static int band_start(int band)
 {
-    if (x < 0 || x >= DISP_W || y < 0 || y >= DISP_H) {
+    return TOWER_MARGIN + band * (TOWER_BAND_H + TOWER_GAP);
+}
+
+static uint16_t tint_digit(uint16_t band)
+{
+    // Keep 20% of the band color for a dark digit with no added light.
+    unsigned r = ((band >> 11) + 2) / 5;
+    unsigned g = (((band >> 5) & 63) + 2) / 5;
+    unsigned b = ((band & 31) + 2) / 5;
+    return (r << 11) | (g << 5) | b;
+}
+
+static void init_lenses(void)
+{
+    // Cache one curve per color. Each active lens is brightest at its center.
+    const int width = TOWER_W - 2 * TOWER_MARGIN;
+    const unsigned range = 100u * width * width;
+    for (int x = 0; x < width; x++) {
+        int distance = 2 * x + 1 - width;
+        unsigned level = range - (100 - TOWER_LENS_EDGE_PCT) * (distance * distance);
+        for (int band = 0; band < TOWER_BANDS; band++) {
+            uint16_t color = band_on[band];
+            unsigned r = ((color >> 11) * level + range / 2) / range;
+            unsigned g = (((color >> 5) & 63) * level + range / 2) / range;
+            unsigned b = ((color & 31) * level + range / 2) / range;
+            s_lens[band][x] = __builtin_bswap16((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
+static void draw_row(uint16_t *row, int y, const tower_counts_t *counts)
+{
+    for (int x = 0; x < TOWER_W; x++) {
+        row[x] = __builtin_bswap16(TOWER_BG);
+    }
+    if (y < TOWER_MARGIN) {
         return;
     }
-    if (on) {
-        s_fb[y][x >> 3] |= (uint8_t)(1u << (x & 7));
-    } else {
-        s_fb[y][x >> 3] &= (uint8_t)~(1u << (x & 7));
+    int band = (y - TOWER_MARGIN) / (TOWER_BAND_H + TOWER_GAP);
+    int local_y = y - band_start(band);
+    if (band >= TOWER_BANDS || local_y >= TOWER_BAND_H) {
+        return;
     }
-}
 
-static void fb_clear(bool on)
-{
-    memset(s_fb, on ? 0xFF : 0x00, sizeof(s_fb));
-}
-
-static void blit_glyph(int x, int y, char c, int scale)
-{
-    if (c < 32 || c > 126) {
-        c = '?';
+    unsigned count = counts->band[band];
+    // Use black for zero to keep contrast on a darker band.
+    uint16_t ink = count ? __builtin_bswap16(tint_digit(band_on[band])) : TOWER_BG;
+    int lower_edge = TOWER_BAND_H - 1 - local_y;
+    int edge = local_y < lower_edge ? local_y : lower_edge;
+    int inset = TOWER_MARGIN + (edge < sizeof(corner_inset) ? corner_inset[edge] : 0);
+    for (int x = inset; x < TOWER_W - inset; x++) {
+        row[x] = count ? s_lens[band][x - TOWER_MARGIN] : __builtin_bswap16(TOWER_OFF);
     }
-    const uint8_t *glyph = font5x7[c - 32];
-    for (int col = 0; col < 5; col++) {
-        for (int row = 0; row < 7; row++) {
-            bool on = (glyph[col] >> row) & 1;
-            for (int sx = 0; sx < scale; sx++) {
-                for (int sy = 0; sy < scale; sy++) {
-                    fb_set(x + col * scale + sx, y + row * scale + sy, on);
+
+    int text_y = local_y - (TOWER_BAND_H - 7 * TOWER_COUNT_SCALE) / 2;
+    if (text_y < 0 || text_y >= 7 * TOWER_COUNT_SCALE) {
+        return;
+    }
+    char label[4];
+    snprintf(label, sizeof(label), "%u", count);
+    int text_w = ((int)strlen(label) * 6 - 1) * TOWER_COUNT_SCALE;
+    int x = (TOWER_W - text_w) / 2;
+    unsigned mask = 1u << (text_y / TOWER_COUNT_SCALE);
+    for (const char *p = label; *p; p++, x += 6 * TOWER_COUNT_SCALE) {
+        const uint8_t *glyph = font5x7[*p - 32];
+        for (int col = 0; col < 5; col++) {
+            if (glyph[col] & mask) {
+                for (int dx = 0; dx < TOWER_COUNT_SCALE; dx++) {
+                    row[x + col * TOWER_COUNT_SCALE + dx] = ink;
                 }
             }
         }
     }
 }
 
-static void draw_text(int x, int y, const char *s, int scale)
+static bool on_pixels_sent(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *context)
 {
-    int cx = x;
-    while (*s) {
-        // paint the cell background first so text overwrites cleanly
-        for (int sy = 0; sy < 7 * scale; sy++) {
-            for (int sx = 0; sx < 6 * scale; sx++) {
-                fb_set(cx + sx, y + sy, false);
-            }
-        }
-        blit_glyph(cx, y, *s++, scale);
-        cx += 6 * scale;
-        if (cx > DISP_W - 6 * scale) {
-            break;
-        }
+    (void)io;
+    (void)event;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(context, &woke);
+    return woke == pdTRUE;
+}
+
+static void transfer_rows(int width, int y, int rows)
+{
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y, width, y + rows, s_pixels));
+    // SPI DMA reads this buffer after draw_bitmap returns.
+    xSemaphoreTake(s_transfer_done, portMAX_DELAY);
+}
+
+static void clear_panel_ram(void)
+{
+    // LCD reset does not clear every pixel in controller memory.
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 0, 0));
+    memset(s_pixels, 0, sizeof(s_pixels));
+    for (int y = 0; y < TOWER_H; y += TRANSFER_ROWS) {
+        transfer_rows(LCD_RAM_W, y, TOWER_H - y < TRANSFER_ROWS ? TOWER_H - y : TRANSFER_ROWS);
     }
 }
 
-// ---------------------------------------------------------------- push to LCD
-
-// The framebuffer bit order matches the SPI stream, so each 172-row pass sends
-// one row of pixels straight out of one framebuffer row.
-static void push_fb(void)
+static void push_rows(int start, int end, const tower_counts_t *counts)
 {
-    uint16_t row[DISP_W];
-    for (int y = 0; y < DISP_H; y++) {
-        uint16_t fg = s_palette[s_rowcolor[y]];
-        for (int i = 0; i < FB_COLS; i++) {
-            uint8_t bits = s_fb[y][i];
-            for (int b = 0; b < 8; b++) {
-                row[i * 8 + b] = (bits >> b) & 1 ? fg : s_palette[COL_BG];
-            }
+    for (int y = start; y < end; y += TRANSFER_ROWS) {
+        int rows = end - y < TRANSFER_ROWS ? end - y : TRANSFER_ROWS;
+        for (int i = 0; i < rows; i++) {
+            draw_row(s_pixels + i * TOWER_W, y + i, counts);
         }
-        esp_lcd_panel_draw_bitmap(s_panel, 0, y, DISP_W, y + 1, row);
+        transfer_rows(TOWER_W, y, rows);
     }
 }
-
-// ---------------------------------------------------------------- init
 
 static void send_init_params(void)
 {
-    // Extra ST7789 register set for the 172x320 1.47" module (from the
-    // Arduino_GFX init table for this exact panel). Duplicated power/gamma
-    // settings are harmless: later writes win.
+    // Extra ST7789 registers for the 172x320 panel from Arduino_GFX.
     esp_lcd_panel_io_tx_param(s_io, 0xB2, (uint8_t[]){0x0C, 0x0C, 0x00, 0x33, 0x33}, 5);
     esp_lcd_panel_io_tx_param(s_io, 0xB7, (uint8_t[]){0x35}, 1);
-    esp_lcd_panel_io_tx_param(s_io, 0xBB, (uint8_t[]){0x1F}, 1);
+    // Use the Waveshare 1.47-inch demo's LCD common-electrode voltage.
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(s_io, 0xBB, (uint8_t[]){0x1A}, 1));
     esp_lcd_panel_io_tx_param(s_io, 0xC0, (uint8_t[]){0x2C}, 1);
     esp_lcd_panel_io_tx_param(s_io, 0xC2, (uint8_t[]){0x01}, 1);
     esp_lcd_panel_io_tx_param(s_io, 0xC3, (uint8_t[]){0x12}, 1);
     esp_lcd_panel_io_tx_param(s_io, 0xC4, (uint8_t[]){0x20}, 1);
     esp_lcd_panel_io_tx_param(s_io, 0xC6, (uint8_t[]){0x0F}, 1);
     esp_lcd_panel_io_tx_param(s_io, 0xD0, (uint8_t[]){0xA4, 0xA1}, 2);
-    esp_lcd_panel_io_tx_param(s_io, 0xE0, (uint8_t[]){0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32,
-                                                      0x44, 0x46, 0x4E, 0x1F, 0x12, 0x27, 0x31}, 14);
-    esp_lcd_panel_io_tx_param(s_io, 0xE1, (uint8_t[]){0xD0, 0x00, 0x02, 0x07, 0x03, 0x28, 0x33,
-                                                      0x47, 0x12, 0x17, 0x15, 0x44, 0x04, 0x10}, 14);
+    // Gamma tables from the Waveshare 1.47-inch ESP-IDF demo (Vernon_ST7789T.c).
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(s_io, 0xE0, (uint8_t[]){
+        0xD0, 0x0D, 0x14, 0x0D, 0x0D, 0x09, 0x38, 0x44, 0x4E, 0x3A, 0x17, 0x18, 0x2F, 0x30}, 14));
+    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(s_io, 0xE1, (uint8_t[]){
+        0xD0, 0x09, 0x0F, 0x08, 0x07, 0x14, 0x37, 0x44, 0x4D, 0x38, 0x15, 0x16, 0x2C, 0x2E}, 14));
+}
+
+static void init_backlight(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+    const ledc_channel_config_t channel = {
+        .gpio_num = DISP_LCD_GPIO_BL,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+}
+
+static unsigned target_backlight(tower_counts_t counts)
+{
+    return (counts.band[TOWER_ATTENTION] || counts.band[TOWER_DONE]) ? BACKLIGHT_BRIGHT_PCT : BACKLIGHT_DIM_PCT;
+}
+
+unsigned display_backlight_percent(void)
+{
+    uint32_t duty = ledc_get_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    return (duty * 100 + BACKLIGHT_DUTY_STEPS / 2) / BACKLIGHT_DUTY_STEPS;
 }
 
 void display_init(void)
 {
+    init_lenses();
     s_lock = xSemaphoreCreateMutex();
+    s_transfer_done = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_lock && s_transfer_done ? ESP_OK : ESP_ERR_NO_MEM);
 
-    // Backlight: plain on. (PWM dimming is a pass-3 nicety.)
-    gpio_reset_pin((gpio_num_t)DISP_LCD_GPIO_BL);
-    gpio_set_direction((gpio_num_t)DISP_LCD_GPIO_BL, GPIO_MODE_OUTPUT);
-    gpio_set_level((gpio_num_t)DISP_LCD_GPIO_BL, 1);
+    init_backlight();
 
     spi_bus_config_t buscfg = {
         .mosi_io_num = DISP_LCD_GPIO_MOSI,
         .miso_io_num = -1,
         .sclk_io_num = DISP_LCD_GPIO_SCLK,
-        .max_transfer_sz = DISP_W * 8 * sizeof(uint16_t),
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = sizeof(s_pixels),
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_spi_config_t iocfg = {
         .dc_gpio_num = DISP_LCD_GPIO_DC,
         .cs_gpio_num = DISP_LCD_GPIO_CS,
-        .pclk_hz = 40 * 1000 * 1000,
+        .pclk_hz = LCD_PCLK_HZ,
         .spi_mode = 0,
-        .trans_queue_depth = 4,
+        .trans_queue_depth = 1,
+        .on_color_trans_done = on_pixels_sent,
+        .user_ctx = s_transfer_done,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
     };
@@ -179,255 +274,45 @@ void display_init(void)
 
     esp_lcd_panel_dev_config_t panelcfg = {
         .reset_gpio_num = DISP_LCD_GPIO_RST,
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .data_endian = LCD_RGB_DATA_ENDIAN_BIG,
         .bits_per_pixel = 16,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(s_io, &panelcfg, &s_panel));
-
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
-    send_init_params();
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
+    send_init_params();
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(s_panel, true));
-    // Landscape: swap the native 172x320 portrait. Orientation is adjustable
-    // on the bench Thursday if the axes mirror wrong.
-    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, true));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, true, false));
+    // USB at bottom: reverse both axes from the cable-up mount.
+    // LCMCTRL 0x2C already reverses the column direction.
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, false));
+    clear_panel_ram();
+    // The visible portrait columns start at controller column 34.
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 34, 0));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
-
-    ESP_LOGI(TAG, "ST7789 172x320 up (landscape %dx%d)", DISP_W, DISP_H);
+    ESP_LOGI(TAG, "ST7789 172x320 up (portrait tower, RAM cleared)");
 }
 
-// ---------------------------------------------------------------- screen
-
-// One status board: a line per agent session, sorted by the caller so
-// finished sessions float to the top. Top-right lightbulb glyph: solid when
-// the bulb is linked, crossed out when it is not. No other chrome.
-
-static const char *BULB_GLYPH[] = {
-    "..#####..",
-    ".#.....#.",
-    "#.......#",
-    "#.......#",
-    "#.......#",
-    ".#.....#.",
-    "..#####..",
-    "...#.#...",
-    "...###...",
-    "....#....",
-};
-#define BULB_W 9
-#define BULB_H 10
-#define ICON_SCALE 2
-#define ICON_X (DISP_W - BULB_W * ICON_SCALE - 6)
-#define ICON_Y 1
-// Icon region incl. the cross-out overhang; kept clear of the first list row.
-#define ICON_RX (ICON_X - 4)
-#define ICON_RY 0
-#define ICON_RW (BULB_W * ICON_SCALE + 8)
-#define ICON_RH 27
-
-// Font is 2x the built-in 5x7 (10x14 cells, 12 px advance): readable at arm's
-// length on the 1.47" panel. Eight rows fit under the icon.
-#define TEXT_SCALE 2
-#define ROW_Y0 28
-#define ROW_STEP 18
-
-static esp_timer_handle_t s_blink_timer;
-static bool               s_icon_visible = true;
-
-static void draw_bulb(int x, int y, bool linked)
+void display_render(tower_counts_t counts)
 {
-    for (int r = 0; r < BULB_H; r++) {
-        for (int c = 0; c < BULB_W; c++) {
-            if (BULB_GLYPH[r][c] == '#') {
-                for (int sy = 0; sy < ICON_SCALE; sy++) {
-                    for (int sx = 0; sx < ICON_SCALE; sx++) {
-                        fb_set(x + c * ICON_SCALE + sx, y + r * ICON_SCALE + sy, true);
-                    }
-                }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_drawn) {
+        push_rows(0, TOWER_H, &counts);
+    } else {
+        for (int band = 0; band < TOWER_BANDS; band++) {
+            if (counts.band[band] != s_last.band[band]) {
+                int start = band_start(band);
+                push_rows(start, start + TOWER_BAND_H, &counts);
             }
         }
     }
-    if (!linked) { // cross it out: a diagonal across the bulb
-        for (int i = -1; i <= BULB_W + 1; i++) {
-            int px = x + i * ICON_SCALE;
-            int py = y + (BULB_H + 1 - i) * ICON_SCALE;
-            for (int sy = 0; sy < ICON_SCALE; sy++) {
-                for (int sx = 0; sx < ICON_SCALE; sx++) {
-                    fb_set(px + sx, py + sy, true);
-                }
-            }
-        }
+    unsigned percent = target_backlight(counts);
+    if (!s_drawn || percent != target_backlight(s_last)) {
+        unsigned duty = (percent * BACKLIGHT_DUTY_STEPS + 50) / 100;
+        ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty));
+        ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
     }
-}
-
-// Push only a rectangle of the framebuffer (used for the blinking icon).
-static void push_region(int x, int y, int w, int h)
-{
-    uint16_t row[DISP_W];
-    for (int yy = 0; yy < h; yy++) {
-        int py = y + yy;
-        if (py < 0 || py >= DISP_H) {
-            continue;
-        }
-        uint16_t fg = s_palette[s_rowcolor[py]];
-        for (int i = 0; i < w; i++) {
-            int px = x + i;
-            bool on = px >= 0 && px < DISP_W && (s_fb[py][px >> 3] & (uint8_t)(1u << (px & 7)));
-            row[i] = on ? fg : s_palette[COL_BG];
-        }
-        esp_lcd_panel_draw_bitmap(s_panel, x, py, x + w, py + 1, row);
-    }
-}
-
-// Toggle the lightbulb glyph while no bulb is linked. Only its own region is
-// redrawn: the session list stays painted underneath.
-static void blink_cb(void *arg)
-{
-    (void)arg;
-    if (!s_panel) {
-        return;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_icon_visible = !s_icon_visible;
-    for (int y = ICON_RY; y < ICON_RY + ICON_RH; y++) {
-        for (int x = ICON_RX; x < ICON_RX + ICON_RW; x++) {
-            fb_set(x, y, false);
-        }
-    }
-    if (s_icon_visible) {
-        draw_bulb(ICON_X, ICON_Y, false); // never linked while blinking
-    }
-    push_region(ICON_RX, ICON_RY, ICON_RW, ICON_RH);
-    xSemaphoreGive(s_lock);
-}
-
-// ---------------- live markers: spinner for running, blink for needs-you ----
-// One 300 ms tick redraws only the marker cell (12x14 px) of animated rows.
-// The row colour bands were set by display_render and stay valid.
-static const asl_session_t *s_anim_sessions;
-static int                  s_anim_count;
-static esp_timer_handle_t   s_anim_timer;
-static uint8_t              s_anim_frame;
-
-static const char SPIN_CH[] = "|/-\\";
-
-static void anim_cb(void *arg)
-{
-    (void)arg;
-    if (!s_panel || !s_anim_sessions) {
-        return;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_anim_frame++;
-    int y = ROW_Y0;
-    for (int i = 0; i < s_anim_count && y + 7 * TEXT_SCALE <= DISP_H; i++, y += ROW_STEP) {
-        char m = 0;
-        if (s_anim_sessions[i].st == ST_RUN) {
-            m = SPIN_CH[s_anim_frame & 3u];                      // one turn / 1.2 s
-        } else if (s_anim_sessions[i].st == ST_ATTN) {
-            m = ((s_anim_frame >> 1) & 1u) ? '!' : ' ';          // 0.6 s on/off
-        } else {
-            continue;
-        }
-        char cell[2] = { m, '\0' };
-        draw_text(6, y, cell, TEXT_SCALE);
-        push_region(6, y, 6 * TEXT_SCALE, 7 * TEXT_SCALE);
-    }
-    xSemaphoreGive(s_lock);
-}
-
-static uint8_t state_color(agent_state_t st)
-{
-    switch (st) {
-    case ST_RUN:  return COL_BLUE;
-    case ST_ATTN: return COL_GREEN;
-    case ST_ERR:  return COL_RED;
-    default:      return COL_WHITE; // idle and finished read as neutral
-    }
-}
-
-void display_render(const asl_session_t *sessions, int count,
-                    bool bulb_found, bool pairing_open,
-                    uint32_t tokens_24h, uint16_t rate_x10)
-{
-    (void)pairing_open; // the lightbulb glyph is the only indicator by design
-    if (!s_panel) {
-        return;
-    }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-
-    fb_clear(false);
-    memset(s_rowcolor, COL_BG, sizeof(s_rowcolor));
-    for (int y = ICON_RY; y < ICON_RY + ICON_RH; y++) {
-        s_rowcolor[y] = COL_WHITE;
-    }
-    draw_bulb(ICON_X, ICON_Y, bulb_found);
-
-    // Header row (top-left, 1x font): all-session tokens for the last 24 h
-    // and the current tokens/s. Values come from the daemon via USAGE.
-    {
-        char tok[12], hdr[40];
-        if (tokens_24h >= 1000000u) snprintf(tok, sizeof tok, "%.1fM", tokens_24h / 1000000.0);
-        else if (tokens_24h >= 1000u) snprintf(tok, sizeof tok, "%uK", (unsigned)(tokens_24h / 1000u));
-        else snprintf(tok, sizeof tok, "%u", (unsigned)tokens_24h);
-        if (tokens_24h == 0u && rate_x10 == 0u) {
-            snprintf(hdr, sizeof hdr, "tokens --");
-        } else {
-            snprintf(hdr, sizeof hdr, "24h %s tok  %u t/s", tok, (unsigned)(rate_x10 / 10u));
-        }
-        draw_text(6, 1, hdr, 1);
-    }
-
-    s_anim_sessions = sessions; // stable storage owned by the caller (globals)
-    s_anim_count    = count;
-    if (s_anim_timer == NULL) {
-        const esp_timer_create_args_t args = { .callback = anim_cb, .name = "anim" };
-        if (esp_timer_create(&args, &s_anim_timer) == ESP_OK) {
-            esp_timer_start_periodic(s_anim_timer, 300 * 1000);
-        } else {
-            s_anim_timer = NULL; // static markers still render; only motion is lost
-        }
-    }
-
-    int y = ROW_Y0;
-    for (int i = 0; i < count && i < ASL_MAX_SESSIONS && y + 7 * TEXT_SCALE <= DISP_H; i++) {
-        char row[64];
-        char marker = sessions[i].st == ST_DONE      ? '+'
-                      : sessions[i].st == ST_ATTN     ? '!'
-                      : sessions[i].st == ST_ERR      ? 'x'
-                      : sessions[i].st == ST_IDLE     ? '.'
-                                                      : '>';
-        snprintf(row, sizeof(row), "%c %s", marker,
-                 sessions[i].title[0] ? sessions[i].title : sessions[i].id);
-        uint8_t col = state_color(sessions[i].st);
-        for (int yy = y; yy < y + 7 * TEXT_SCALE && yy < DISP_H; yy++) {
-            s_rowcolor[yy] = col;
-        }
-        draw_text(6, y, row, TEXT_SCALE);
-        y += ROW_STEP;
-    }
-
-    push_fb();
-
-    // No bulb linked: blink the icon while the network is open / discovery
-    // retries — that is the pairing indicator now. Only the icon region is
-    // re-pushed, not the whole screen.
-    s_icon_visible = true;
-    if (!bulb_found) {
-        if (s_blink_timer == NULL) {
-            const esp_timer_create_args_t args = { .callback = blink_cb, .name = "blink" };
-            if (esp_timer_create(&args, &s_blink_timer) != ESP_OK) {
-                s_blink_timer = NULL;
-            }
-        }
-        if (s_blink_timer != NULL) {
-            esp_timer_stop(s_blink_timer); /* ignore NOT_RUNNING */
-            esp_timer_start_periodic(s_blink_timer, 800 * 1000);
-        }
-    } else if (s_blink_timer != NULL) {
-        esp_timer_stop(s_blink_timer);
-    }
-
+    s_drawn = true;
+    s_last = counts;
     xSemaphoreGive(s_lock);
 }

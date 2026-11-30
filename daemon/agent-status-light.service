@@ -1,0 +1,12 @@
+[Unit]
+Description=Agent Tower Light
+
+[Service]
+Type=simple
+ExecStart=%h/projects/agent-tower-light/.venv/bin/python %h/projects/agent-tower-light/daemon/statusd.py --http 127.0.0.1:7788 --port /dev/ttyACM0
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
