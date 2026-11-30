@@ -51,7 +51,8 @@ class HermesBoard:
         if len({row.id for row in rows}) != len(rows):
             raise ValueError("duplicate row")
         # Older plugins identify a worker by this generated title and suffix.
-        rows = [row for row in rows if row.state in {"ATTN", "ERR"} or row.title != f"Subagent {row.id[1:]}"]
+        # A worker may count as working, but its finished row never counts as finished.
+        rows = [row for row in rows if row.state in {"RUN", "ATTN", "ERR"} or row.title != f"Subagent {row.id[1:]}"]
         self._expire()
         if not rows:
             self.sources.pop(source, None)

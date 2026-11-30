@@ -98,17 +98,26 @@ class HermesHooksTest(unittest.TestCase):
         self.now += 901
         self.assertEqual(self.phases(), ["RUN"])
 
-    def test_delegated_workers_do_not_take_slots_from_parent_chats(self):
+    def test_delegated_worker_counts_as_working_then_leaves_without_a_finished_row(self):
+        self.hooks["pre_llm_call"](session_id="worker", platform="subagent", turn_id="u")
+        self.assertEqual(self.phases(), ["RUN"])
+        self.hooks["on_session_end"](session_id="worker", platform="subagent", turn_id="u", completed=True)
+        self.assertEqual(self.phases(), [])
+
+    def test_many_delegated_workers_are_capped_and_add_no_finished_rows(self):
         self.emit("pre_llm_call", session_id="parent", turn_id="t")
-        self.emit("on_session_open", session_id="other")
         for i in range(10):
             self.hooks["pre_llm_call"](session_id=f"worker-{i}", platform="subagent", turn_id="u")
         self.hooks["on_session_end"](session_id="worker-9", platform="subagent", turn_id="u", completed=True)
-        self.assertEqual(self.phases(), ["RUN", "IDLE"])
+        phases = self.phases()
+        self.assertEqual(len(phases), 8)
+        self.assertNotIn("DONE", phases)
 
     def test_delegated_worker_human_input_still_takes_priority(self):
         self.hooks["pre_llm_call"](session_id="worker", platform="subagent", turn_id="u")
         self.hooks["on_human_input_request"](session_id="worker", request_id="p")
         self.assertEqual(self.phases(), ["ATTN"])
         self.hooks["on_human_input_resolved"](session_id="worker", request_id="p")
+        self.assertEqual(self.phases(), ["RUN"])
+        self.hooks["on_session_end"](session_id="worker", platform="subagent", turn_id="u", completed=True)
         self.assertEqual(self.phases(), [])

@@ -139,9 +139,10 @@ class StatusBridge:
                 if not (session.turns or session.prompts) and now - session.updated >= INACTIVE_SECONDS:
                     del self.sessions[sid]
             rows = [(session, session.state(now)) for session in self.sessions.values()]
-            # Delegated work belongs to its parent chat. Keep alerts that need attention.
+            # A running delegated worker counts as active work. When it ends,
+            # drop it: it never lands in the finished band. Keep its alerts.
             visible = ((session, state) for session, state in rows
-                       if not session.delegated or state in {"ATTN", "ERR"})
+                       if not session.delegated or state in {"RUN", "ATTN", "ERR"})
             selected = sorted(visible, key=lambda item: (PRIORITY[item[1]], -item[0].updated))[:DISPLAY_ROWS]
             return [{"id": s.id, "state": state, "title": s.title} for s, state in selected]
 

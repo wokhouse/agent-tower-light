@@ -59,12 +59,13 @@ class HermesBoardTest(unittest.TestCase):
         self.board.sync(self.send)
         self.assertEqual(self.lines, ["ROW H0000001 RUN Hermes"])
 
-    def test_older_plugin_workers_do_not_add_working_or_finished_rows(self):
+    def test_older_plugin_worker_rows_count_as_working_but_never_as_finished(self):
         desktop = row(1, "RUN", "Desktop 0000001")
         self.board.receive("a" * 32, [desktop, row(2, "RUN", "Subagent 0000002"),
                                       row(3, "DONE", "Subagent 0000003")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW H0000001 RUN Desktop 0000001"])
+        self.assertEqual(self.lines, ["ROW H0000002 RUN Subagent 0000002",
+                                      "ROW H0000001 RUN Desktop 0000001"])
 
     def test_older_plugin_worker_prompt_reaches_the_board(self):
         self.board.receive("a" * 32, [row(2, "ATTN", "Subagent 0000002")])
