@@ -1,0 +1,64 @@
+{
+  "text": "github.com/wokhouse/agent-tower-light  Jade Fung 2026",
+  "baseline": -7.75,
+  "pitch": 1.1,
+  "ink_bounds": [
+    -8.98,
+    -12.4,
+    -7.28,
+    45.74
+  ],
+  "old_bounds": [
+    -9.075,
+    -41.95,
+    -7.30596,
+    15.75492
+  ],
+  "old_overlap": 5.292190863045719,
+  "new_overlap": 0.0,
+  "left_offset_change": 29.550000000000004,
+  "anchor_trial_overlap": 4.951457320154698,
+  "character_gap": 0.15999999999998946,
+  "gaps": {
+    "parts": 1.0060155108391506,
+    "buzzer": 1.0060155108391506,
+    "outlet": 0.5,
+    "drills": 0.530148786766907,
+    "edge": 0.4949999999999993,
+    "strap bow": 3.259999999999998,
+    "pads (front mask)": 2.7349999999999994,
+    "paste": 3.0049999999999994,
+    "front probes": 51.82209768837022,
+    "service marks": 8.021227220123523,
+    "via rim": 0.380146878285426
+  },
+  "band_gaps": {
+    "parts": 0.8440379138403682,
+    "buzzer": 0.8440379138403682,
+    "outlet": 0.5,
+    "drills": 0.35499999999999954,
+    "edge": 0.4949999999999993,
+    "strap bow": 3.259999999999998,
+    "pads (front mask)": 2.355,
+    "paste": 2.625,
+    "front probes": 51.80819939932287,
+    "service marks": 7.990000000000001,
+    "via rim": 0.20500000000000002
+  },
+  "front_service_segments": 186,
+  "reference_objects": 20,
+  "closest_part": [
+    1.0060155108391506,
+    "BZ1"
+  ],
+  "hyphen_length": [
+    -8.41,
+    15.1,
+    -8.23,
+    16.04
+  ],
+  "smallest_counter_diameter_mm_and_char": [
+    0.1999999999999993,
+    "e"
+  ]
+}

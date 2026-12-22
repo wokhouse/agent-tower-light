@@ -1,0 +1,14 @@
+sdcc_4.2.0+dfsg-1_amd64.deb: OK
+sdcc-libraries_4.2.0+dfsg-1_all.deb: OK
+tcc.deb: OK
+packihx: read 198 lines, wrote 377: OK.
+Shared parser: fragmentation, slot replay, pulse expiry, overflow, RGBW, clear and session reset passed
+USB register harness: configuration, DTR, suspend/resume, deconfiguration and bus reset passed
+Timer 2: every duration 10..1000 ms expired. PWM2: every divider 400..5000 Hz passed.
+Sound: register setup, parser, limits, attention, completion, mute, stop, lifecycle and stale input passed
+Native: suspend stopped PWM2 and Timer 2, discarded queued and partial lines, and preserved permission only. Resume did not replay.
+Native: close, deconfigure and reset revoked permission. CLEAR and IDLE stopped output but kept permission.
+Native: red beat green in both orders, green LED stayed on, green audio worked after expiry, and manual TONE replaced red.
+Desk: silent restore, one SOUND ON across resume, fresh manual tone, simultaneous DONE/ATTN with both LEDs and red audio passed.
+5859 programmed bytes. USB 2.0, CDC ACM, 250 mA, endpoint pair and boot boundary passed.
+fabe3259c47719030e494a51618ebccbe8f440429acf94ad5c311b5ef314dd9d  ../USB-DATA-126-SOUND.hex

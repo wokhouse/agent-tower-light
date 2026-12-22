@@ -1,0 +1,68 @@
+ERROR   EVIDENCE.md:par3 [rule 6.6] paragraph has 7 sentences (max 6).
+ERROR   EVIDENCE.md:par4 [rule 6.6] paragraph has 7 sentences (max 6).
+ERROR   EVIDENCE.md:par5 [rule 6.6] paragraph has 9 sentences (max 6).
+ERROR   EVIDENCE.md:par6 [rule 6.6] paragraph has 10 sentences (max 6).
+ERROR   EVIDENCE.md:par8 [rule 6.6] paragraph has 10 sentences (max 6).
+ERROR   EVIDENCE.md:par10 [rule 6.6] paragraph has 10 sentences (max 6).
+ERROR   EVIDENCE.md:par11 [rule 6.6] paragraph has 8 sentences (max 6).
+ERROR   EVIDENCE.md:par12 [rule 6.6] paragraph has 8 sentences (max 6).
+ERROR   EVIDENCE.md:par14 [rule 6.6] paragraph has 9 sentences (max 6).
+ERROR   EVIDENCE.md:par15 [rule 6.6] paragraph has 9 sentences (max 6).
+ERROR   EVIDENCE.md:par16 [rule 6.6] paragraph has 10 sentences (max 6).
+ERROR   EVIDENCE.md:par17 [rule 6.6] paragraph has 12 sentences (max 6).
+ERROR   EVIDENCE.md:par18 [rule 6.6] paragraph has 9 sentences (max 6).
+ERROR   EVIDENCE.md:par18 [rule 5.1/6.3] sentence has 27 words (max 25): "Assuming room-temperature copper, the model gives 46.0 mV..."
+ERROR   EVIDENCE.md:par20 [rule 6.6] paragraph has 8 sentences (max 6).
+ERROR   EVIDENCE.md:par21 [rule 6.6] paragraph has 7 sentences (max 6).
+WARNING EVIDENCE.md:par4 [rule 3.5] "including": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par5 [rule 3.5] "handling": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par6 [rule 3.5] "corresponding": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par8 [rule 3.5] "listing": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par8 [rule 3.5] "listing": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par9 [rule 3.5] "operating": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par9 [rule 3.5] "rating": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par12 [rule 3.5] "passing": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par15 [rule 3.5] "including": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par16 [rule 3.5] "adding": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par18 [rule 3.5] "including": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par18 [rule 3.5] "Charging": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par18 [rule 3.5] "Assuming": an "-ing" form is permitted only in a technical name.
+WARNING EVIDENCE.md:par18 [rule 3.5] "switching": an "-ing" form is permitted only in a technical name.
+
+CHECK   327 words are not in the approved word list.
+        Each must be an approved technical name or technical verb:
+        both, mm, copper, matched, actual, clock, model, load, gate, lands
+        host, application, pixel, loader, inline-credit, films, including, nominal, still, murata
+        image, three, timer, ms, divider, bytes, frames, sink, resistor, series
+        files, pilot, programs, byte, circuit, graph, paths, every, switch, gaps
+        board, locator, old, boot, process, shell, rail, confirm, firmware, implements
+        rebuild, software, worktree, listing, call, requires, connector, retains, per, hz
+        pins, pulse, branches, produced, parser, descriptors, option, note, reset, pin
+        contacts, reach, current, neither, nor, prove, inrush, active, individual, about
+        omits, voltage, logic, alternate, shunts, bound, specifies, routes, temperature, fixture
+        recovery, options, inside, drill, member, gerber, cosmetic, formed, numbered, joined
+        islands, plated, barrels, assigned, nets, orphan, covered, routed, lists, net
+        split, feet, unrelated, concerns, selected, reuse, land, subtotal, gap, stencil
+        measurements, guarantees, power, identity, cautions, matter, placement, vent, reel, solder
+        no-wash, handling, factory, acceptance, outside, archive, commands, lights, passed, separate
+        alert, priority, nine, corresponding, alone, exact, hashes, original, linked, initialization
+        review, either, permits, configuration, reference, even, positive, return, losses, consume
+        entire, margin, design, conflict, observed, crash, selects, peripheral, independent, least
+        direct-supply, operating, rating, requirement, timers, four, tick, startup, frame, partial
+        expiry, main, service, flag, within, base, duty, bit, now, prior
+        clocks, linked-byte, oscilloscope, buffers, two, builds, checked, checksums, address, raw
+        boot-region, compiler, packages, license, origin, hash, covers, integer, requests, boundaries
+        suspend, passing, real, serial, plugin, private, daemon, pseudo-terminal, compiled, target
+        red, green, zero, mute, reached, reconnect, restored, state, request, enumerate
+        shunt, array, references, fuse, limiter, own, contract, extra, separately, switched
+        capacitors, electronics, second, capacitance, descriptor, acceptable, sinks, configured, nonblack, slew
+        reverse-power, discharge, channel, currents, maxima, pixels, average, cap, phases, coincide
+        adding, allowance, high-state, intentionally, peaks, trip, resistance, ideal, figures, specify
+        absolute, ratings, under, native, describe, simple, drive, instead, blocks, steady
+        discharges, sounder, biases, loads, resistors, silence, sustained, peak, narrower, stubs
+        charging, listed, segment, overstates, simultaneous, trace, loss, assuming, room-temperature, cable
+        vias, switching, transients, enclosure, unattended, originally, called, fitted, supersede, normally
+        key, notation, occupies, immutable, absent, disabled, active-low, defeats, proves, require
+        factory-default, preserve, runs, established, any, physical, chip
+
+Result: 16 errors, 14 warnings.

@@ -1,0 +1,58 @@
+d24164b78a88beae22c3956eac153fed5b6503cdc77fb7a798c821ad3ceeb016 ../sound-16-rounded/USB-CH552G-16-ROUNDED-REVIEW-ONLY.zip
+f338388bd74359965378ce212a430cafaa88eded1f2fe4bf3eb2314c476ce3c0 ../sound-16-inline-credit/USB-CH552G-16-INLINE-CREDIT-CANDIDATE.zip
+68c6eb7379b691a9a6072a4ca0e79ca25c4c34009637a77bc6b5a9325dd2e035 factory/BOM.csv
+aad5dabad6299665cc43211590356e3e9ba0f1228ad683116f708ae400f011c1 factory/CPL.csv
+4d827c07d6e2385c541bf72d999e108fcad1c3f739dbd8aa2b1f49b26886bb48 parts.json
+e5b9a0544e076edb23a5d4a21a7734ebd6594215e11f16cf96fc4f9847d58b8a factory/Gerbers-and-drills.zip
+52d6c0fc08f2733cb2ec7fc50912fb5ec1db1387ca11b15568dc6203dc571b10 F_Cu.gbr
+bfc9a5074373e06f98377a985bf3c7dfe6ade28df4460339155b54f852036ed6 B_Cu.gbr
+4141868b5ad75b236cb0a1aa6199e2ae70a7c24236ce12da723091b0cebe3c77 drill-L1-L2.drl
+77dc544f0f549aca4f7efb6c09826cb23d8add1927c7932f52be99badbfd6b30 drill_npth.drl
+J1 {'1': 'GND', '2': 'VBUS', '4': 'CC1', '5': 'DM', '6': 'DP', '7': 'DM', '8': 'DP', '10': 'CC2', '11': 'VBUS', '12': 'GND', '13': 'GND', '14': 'GND', '15': 'GND', '16': 'GND'}
+D1 {'1': 'GND', '2': 'DIN', '3': 'VPIX', '4': 'PIX12'}
+D2 {'1': 'GND', '2': 'PIX12', '3': 'VPIX', '4': 'PIX23'}
+D3 {'1': 'GND', '2': 'PIX23', '3': 'VPIX'}
+U1 {'2': 'PIX_EN_N', '3': 'PIX_DATA', '12': 'DP', '13': 'DM', '14': 'GND', '15': 'VBUS', '16': 'V33', '7': 'PWM2'}
+U2 {'1': 'DP', '2': 'GND', '3': 'DM', '4': 'DM', '5': 'VBUS', '6': 'DP'}
+Q1 {'1': 'PIX_EN_N', '2': 'VBUS', '3': 'VPIX'}
+R1 {'1': 'PIX_DATA', '2': 'DIN'}
+R2 {'1': 'GND', '2': 'CC1'}
+R3 {'1': 'CC2', '2': 'GND'}
+R4 {'1': 'VBUS', '2': 'PIX_EN_N'}
+R5 {'1': 'GND', '2': 'PIX_DATA'}
+C1 {'1': 'GND', '2': 'VBUS'}
+C2 {'1': 'GND', '2': 'V33'}
+C3 {'1': 'GND', '2': 'VBUS'}
+C4 {'1': 'VPIX', '2': 'GND'}
+C5 {'1': 'VPIX', '2': 'GND'}
+C6 {'1': 'VPIX', '2': 'GND'}
+TP1 {'1': 'DP'}
+TP2 {'1': 'V33'}
+TP3 {'1': 'GND'}
+R6 {'1': 'DP', '2': 'BOOT_R'}
+S1 {'1': 'BOOT_R', '2': 'BOOT_R', '3': 'V33', '4': 'V33'}
+R7 {'1': 'PWM2', '2': 'AC_IN'}
+C7 {'1': 'AC_IN', '2': 'SOUND'}
+R8 {'1': 'SOUND', '2': 'GND'}
+R9 {'1': 'PWM2', '2': 'GND'}
+BZ1 {'1': 'SOUND', '2': 'GND'}
+typ pixel peak/average mA 122.37 30.887647058823525
+VPIX 0.48 mm width, mm summed length 122.10907101679406
+GND 0.2 mm width, mm summed length 3.9495252500044584
+GND 0.3 mm width, mm summed length 0.7490999999999985
+GND 0.35 mm width, mm summed length 8.360000000000014
+GND 0.36 mm width, mm summed length 166.50195368739534
+18 um; track model ohms, mV, mW 0.7308128573022898 89.42956934808122 10.9434964011247
+35 um; track model ohms, mV, mW 0.3758466123268919 45.99234995044176 5.62808386343556
+R5 high, R7+R9 source, R7 sink mA 8.169934640522875 7.407407407407407 3.7037037037037037
+5.25V modeled subtotal mA 148.76958407605468
+99c70fcdca70572ce54be9886e5990d78a3f5a87982793c263b2d65e95915384 ../sound-integration/tower-sound-software.zip
+host README.md 731eed1e501482fabc427947b9a6298c0770b0b3fc436580a4e81f3ec08bf36d matches archive True
+host daemon/hermes_board.py 0c85a4b7389756eb198bfdfea2b6aa09ea3af619e56b1b83d3b5b4f1f34ac83b matches archive True
+host daemon/requirements.txt 0b81718d1cbe8a7696e45a9388c9205272b5e345cd79d0cf1ccfb7a9fd1925e9 matches archive True
+host daemon/statusd.py a1191427e08efd3d57857fa6ff26da4593025afd4a6d63972b24260bc24678bb matches archive True
+host hermes/agent-status-light/__init__.py 690f27230d2c552771141afff67b0d5258964613d57ad67e3f1da21339d43a3f matches archive True
+host hermes/agent-status-light/plugin.yaml 3c3430771696c2ea3cbd650b97a202e62d8a84df50d802be35935f51a86cd1d6 matches archive True
+host tests/test_hermes_board.py 279a50bd12131ab13aa187870a87f10da96b2cc63530217d8435fcc61bd692ad matches archive True
+host tests/test_hermes_plugin.py 790e0248bde42d5d7f2e68d35e0aab986df268452c87463bad8b7d365d84c4b0 matches archive True
+host tests/test_hermes_transport.py 8f149795033f014f37a03917dbadf73298d97074b53722c94e9017ebb0714a8f matches archive True
