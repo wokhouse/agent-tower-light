@@ -1,67 +1,74 @@
 # Agent Tower Light
 
-The status tower, in its ordered form: a 16.0 × 134.6 mm USB desk board with a
-CH552G, three SKC6812RGBW status pixels, and a Murata PKLCS1212E4001-R1
-piezo. Five boards were ordered from JLCPCB against the files in `pcb/`.
-Earlier prototypes (the ESP32-C6 LCD desk tower, the host daemon, and the
-Zigbee bulb path) are retired; they remain in this repository's git history.
+A USB-C desk status tower for AI coding agents. The board uses a WCH CH552G microcontroller, three SKC6812RGBW LEDs, and a Murata PKLCS1212E4001-R1 piezo sounder (`pcb/`). Any agent, editor, or script can drive the board over its plain-text USB serial protocol. This repo ships a native Paseo plugin (`paseo-plugin/`) today, and contributions for other agents and platforms are welcome.
 
-## Layout
+If you want to buy a PCB, email me at [hello@fungj.net](mailto:hello@fungj.net) (local pickup in San Francisco only, very ad hoc).
 
-| Path | What it is |
-| --- | --- |
-| `pcb/` | The ordered design. `native/` is the tscircuit source, `factory/` holds the order inputs (Gerber ZIP, corrected BOM and CPL). `ORDER-NOTES.md` is the JLC order worksheet with the verified part codes. |
-| `firmware/` | The CH552G firmware: 16 MHz release source, SDCC build, native tests, and the packed image. |
-| `bringup/` | The five-board pilot release kit: the electrical gate decision, bench procedure, check scripts, and the alternate raw binary. |
+## How it works
 
-Each sealed set verifies itself: `sha256sum -c SHA256SUMS` passes inside both
-`pcb/` and `bringup/`.
+The tower has three independent LED bands and a piezo sounder:
 
-## Build
+- **Blue (bottom)**: work is running.
+- **Green (middle)**: work finished and needs review.
+- **Red (top)**: an agent needs input or failed.
+- **Piezo chimes**: plays a warm 4-note rising arpeggio (`C6 → E6 → G6 → C7`) on finished and an inquisitive 4-note motif (`E6 → G6 → F#6 → A6`) on blocked.
 
-From `firmware/`: `sh build.sh`. It pins SDCC 4.2.0 (fetches the .debs into
-`.tools/` and verifies them), runs the host tests, and writes
-`build/USB-DATA-126-SOUND.hex`. The committed image at
-`firmware/USB-DATA-126-SOUND.hex` is byte-identical to a fresh build
-(`fabe3259c477…5ef314dd9d`, 5859 programmed bytes).
+On every power-on, the tower runs a 1.1-second self-test across Blue, Green, Red, and all three pixels with a chime. It then turns off until a host connects.
 
-## Flash
+## Build and flash firmware
 
-Use the WCH ISP loader; do not erase the chip. Hold S1 while attaching USB,
-release it when the loader appears, and program only the application area.
+Requires SDCC (`brew install sdcc`) and `libusb` (`brew install libusb`).
 
 ```sh
-pipx install wchisp
-wchisp list
-wchisp flash firmware/USB-DATA-126-SOUND.hex
-wchisp go app
+sh firmware/build.sh
 ```
 
-For a raw application writer at origin zero, use `bringup/pilot-16MHz.bin`;
-it holds the same application bytes as the HEX. Do not use any historical
-24 MHz image. `bringup/BRINGUP.md` is the full supervised bench procedure and
-release gate.
+The build writes `firmware/build/tower.bin` and verifies the 16 MHz clock configuration, USB descriptors, and the `0x3800` bootloader boundary.
 
-## Serial interface
+To flash a blank board, hold `S1` while you plug in USB, release `S1`, and run:
 
-Open the USB CDC port with DTR held. One ASCII command per line, no replies:
-
-```
-ROW <slot> <IDLE|RUN|DONE|ATTN|ERR>   set a status slot
-DROP <slot>                          remove a slot
-CLEAR / IDLE                         clear the tower
-PULSE RED / PULSE GREEN              one attention or completion pulse
-SOUND ON / SOUND OFF                 allow or stop audio
-TONE <hz> <ms>                       400–5000 Hz, 10–1000 ms
-TONE STOP                            stop the note, keep permission
+```sh
+DYLD_LIBRARY_PATH=/opt/homebrew/lib uvx chprog firmware/build/tower.bin
 ```
 
-Red pulses 3900 Hz for 80 ms, green 2000 Hz for 140 ms; red outranks green.
-Suspend, reset, and loss of DTR cancel the note and unread bytes.
+Once flashed, you can enter the WCH bootloader without holding `S1` by sending `BOOT\n` over the USB serial port.
 
-## Limits
+## Serial protocol
 
-The USB identity `FFFF:0126` is a test allocation, not production. The pilot gate (`bringup/BRINGUP.md`) is GO for bench work only: unattended operation,
-distribution, and USB compliance are NO-GO until measured, and no hardware
-tests have been run yet. BRINGUP.md requires a protected, current-monitored
-5 V USB data source on the bench.
+The board enumerates as USB CDC ACM (`VID 0xFFFF`, `PID 0x0126`, product `Agent Tower Light`). Send newline-terminated ASCII commands at 115200 baud:
+
+```text
+P                  Reply with OK P v3 <enum> <mis> <fg>
+S <r> <g> <b>      Set red (top), green (middle), blue (bottom) levels 0-63
+O                  Turn off all pixels and stop audio
+C F                Play the finished chime
+C B                Play the blocked chime
+T <hz> <ms>        Play a square wave (400-5000 Hz, 10-1000 ms)
+BOOT               Detach USB and jump to the WCH ISP bootloader
+```
+
+## Integrations
+
+### Paseo (`paseo-plugin/`)
+
+Requires Paseo 0.21.5 or later on macOS.
+
+```sh
+cd paseo-plugin
+npm install
+paseo plugin install "$(pwd)"
+```
+
+The plugin mirrors live Paseo workspace states (`running`/`waiting` → blue, `attention` → green until marked `done`, `needs_input`/`failed` → red). It plays the finished and blocked chimes on transitions. Configure lights, chimes, brightness, background workspaces, and hardware tests under **Settings → Agent Tower Light**.
+
+Run checks for the plugin with:
+
+```sh
+cd paseo-plugin
+npm run typecheck
+npm test
+```
+
+### Other agents
+
+Right now Paseo is the only built-in integration. Because the board accepts plain newline commands over USB serial, you can connect any other agent, CLI hook, or daemon. Pull requests for new integrations and Linux or Windows host transports are welcome.

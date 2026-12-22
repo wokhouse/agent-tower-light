@@ -1,165 +1,408 @@
-#include "usb/usb_cdc.h"
-#ifndef TOWER_HOST_TEST
-#include "usb/system.h"
+#include "usb_cdc.h"
+#include "system.h"
+#include <string.h>
+
+#if F_CPU != 16000000UL
+#error "Tower firmware timing requires 16 MHz F_CPU"
 #endif
-#include "protocol.h"
-SBIT(DIN,0x90,5);
-SBIT(EN_N,0x90,4);
-static uint8_t powered;
-static uint8_t opted_in, periods, red_note;
-#if !defined(TOWER_HOST_TEST) && F_CPU != 16000000UL
-#error Sound and pixel clocks require 16 MHz
-#endif
-static void sound_clock_init(void) {
-    T2MOD=bT0_CLK|bT1_CLK|bT2_CLK; /* All three timers at Fsys/4. */
-    T2CON=0; RCAP2=(uint16_t)(0u-64000u);
+
+SBIT(DIN,  0x90, 5);
+SBIT(EN_N, 0x90, 4);
+
+/* Hardware limits & frame layout (SKC6812RGBW GRBW x 3 pixels = 12 bytes) */
+#define FRAME_BYTES            12
+#define PIX_D1_BLUE            2
+#define PIX_D2_GREEN           4
+#define PIX_D3_RED             9
+#define MAX_CHANNEL_LEVEL      63
+
+/* Piezo bounds & chirp definitions (Murata PKLCS1212E4001-R1, 4 kHz peak) */
+#define TONE_MIN_HZ            400u
+#define TONE_MAX_HZ            5000u
+#define TONE_MIN_MS            10u
+#define TONE_MAX_MS            1000u
+#define PWM_CLOCK_DIV_BASE     62500UL
+#define PWM_HALF_DUTY          128
+
+/* Blocked: B10 Inquisitive Hop (E6 -> G6 -> F#6 -> A6, unresolved question) */
+#define CHIRP_BLOCKED_HZ1      1330u
+#define CHIRP_BLOCKED_HZ2      1563u
+#define CHIRP_BLOCKED_HZ3      1488u
+#define CHIRP_BLOCKED_HZ4      1736u
+#define CHIRP_BLOCKED_STEP_MS  55u
+#define CHIRP_BLOCKED_GAP_MS   18u
+#define CHIRP_BLOCKED_TAIL_MS  230u
+
+/* Finished: F3a-long lower octave (C6 -> E6 -> G6 -> C7, warm C-major arp) */
+#define CHIRP_FINISHED_HZ1     1042u
+#define CHIRP_FINISHED_HZ2     1330u
+#define CHIRP_FINISHED_HZ3     1563u
+#define CHIRP_FINISHED_HZ4     2083u
+#define CHIRP_FINISHED_STEP_MS 35u
+#define CHIRP_FINISHED_GAP_MS  8u
+#define CHIRP_FINISHED_TAIL_MS 230u
+
+/* Timing constants (Timer0 runs at F_CPU/4 = 4 MHz -> 4000 ticks/ms) */
+#define T0_TICKS_PER_MS        4000u
+#define USB_DETACH_MS          60u
+#define BOOT_SETTLE_MS         250u
+#define BOOTLOADER_DETACH_MS   40u
+#define VPIX_SETTLE_MS         25u
+#define LATCH_DELAY_MS         1u
+#define BOOT_SWEEP_LEVEL       36
+#define BOOT_SWEEP_STEP_MS     280u
+#define BOOT_SWEEP_ALL_MS      260u
+#define BOOT_SWEEP_HZ1         2200u
+#define BOOT_SWEEP_MS1         50u
+#define BOOT_SWEEP_GAP_MS      30u
+#define BOOT_SWEEP_HZ2         3200u
+#define BOOT_SWEEP_MS2         65u
+
+/* Protocol parser limits */
+#define LINE_BUF_SIZE          40
+#define PARSE_MAX_VALUE        6000u
+#define ASCII_PRINTABLE_MIN    32
+#define ASCII_PRINTABLE_MAX    126
+#define WCH_BOOTLOADER_ADDR    0x3800u
+
+__xdata uint8_t frame[FRAME_BYTES];
+static __xdata char line_buf[LINE_BUF_SIZE];
+static uint8_t line_len = 0;
+static uint8_t line_discard = 0;
+static uint8_t powered = 0;
+
+static void init_pins(void) {
+  DIN = 0;
+  EN_N = 1;
+  P1_DIR_PU &= ~0x10;
+  P1_MOD_OC = (P1_MOD_OC & ~0x20) | 0x10;
+  P1_DIR_PU |= 0x20;
+
+  PWM_CTRL = bPWM_CLR_ALL;
+  PWM2_ = 0;
+  P3_MOD_OC &= ~bPWM2_;
+  P3_DIR_PU |= bPWM2_;
+  PIN_FUNC |= bPWM2_PIN_X;
 }
 
-static uint8_t port_ready(void) {
-    return USB_ENUM_OK && CDC_getDTR() && !UIF_BUS_RST && !UIF_SUSPEND && !(USB_MIS_ST & bUMS_SUSPEND);
+unsigned char __sdcc_external_startup(void) {
+  init_pins();
+  return 0;
 }
-void sound_stop(void) {
-    PWM_CTRL=bPWM_CLR_ALL;
-    PWM2_=0;
-    TR2=0; TF2=0; periods=0; red_note=0;
+
+static void delay_ms_raw(uint16_t ms) {
+  while (ms--) {
+    TR0 = 0;
+    TF0 = 0;
+    TH0 = (uint8_t)((65536u - T0_TICKS_PER_MS) >> 8);
+    TL0 = (uint8_t)(65536u - T0_TICKS_PER_MS);
+    TR0 = 1;
+    while (!TF0);
+    TR0 = 0;
+    TF0 = 0;
+  }
 }
-void sound_mode(uint8_t enabled) {
-    opted_in=enabled && port_ready();
-    if(!opted_in) sound_stop();
-}
-void sound_play(uint16_t hz, uint16_t ms) {
-    uint8_t div;
-    if(!opted_in || !port_ready() || hz<400 || hz>5000 || ms<10 || ms>1000) return;
-    div=(62500UL+hz/2)/hz;
-    sound_stop();
-    /* First partial period, then fixed 16 ms hardware reloads. */
-    periods=1+((ms-1)>>4);
-    T2COUNT=0u-(1+((ms-1)&15))*4000u;
-    PWM_CK_SE=div; PWM_CTRL=0; /* Release counter clear with outputs disconnected. */
-    PWM_DATA2=128;
-    PWM_CTRL=bPWM2_OUT_EN; TR2=1;
-}
-void sound_pulse(uint8_t attention) {
-    if(attention) {
-        sound_play(3900,80);
-        red_note=TR2;
-    } else if(!red_note) sound_play(2000,140);
-}
-static void sound_poll(void) {
-    if(TF2) {
-        TF2=0;
-        if(!periods || !--periods) sound_stop();
+
+static void delay_ms_usb(uint16_t ms) {
+  while (ms--) {
+    TR0 = 0;
+    TF0 = 0;
+    TH0 = (uint8_t)((65536u - T0_TICKS_PER_MS) >> 8);
+    TL0 = (uint8_t)(65536u - T0_TICKS_PER_MS);
+    TR0 = 1;
+    while (!TF0) {
+      USB_interrupt();
     }
+    TR0 = 0;
+    TF0 = 0;
+  }
 }
 
-/* First application hook, before the C runtime clears memory. */
-uint8_t _sdcc_external_startup(void) {
-    DIN=0;
-    EN_N=1;
-    P1_DIR_PU &= ~0x10;
-    P1_MOD_OC=(P1_MOD_OC & ~0x20) | 0x10;
-    P1_DIR_PU |= 0x20;
-    PWM_CTRL=bPWM_CLR_ALL;
-    PWM2_=0;
-    P3_MOD_OC &= ~bPWM2_;
-    P3_DIR_PU |= bPWM2_;
-    PIN_FUNC |= bPWM2_PIN_X;
-    return 0;
-}
-
-static void off(void) {
-    DIN=0;                       /* no current into an unpowered DIN */
-    EN_N=1;                      /* release open drain */
-    powered=0;
-}
-void session_end(void) {
-    sound_mode(0);
-    off();
-    CDC_readByteCount=0;
-    UEP2_CTRL=(UEP2_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
-    CDC_controlLineState=0;
-    clear_state();
-}
-void sound_boundary(void) {
-    uint8_t n=CDC_readByteCount;
-    sound_stop();
-    break_stream(n,n && EP2_buffer[CDC_readPointer+n-1]=='\n');
-    CDC_readByteCount=0;
-    UEP2_CTRL=(UEP2_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
-}
-void tower_suspend(void) {
-    off();
-    dirty=1; /* USB suspend preserves the open stream and slot table. */
-    if((USB_MIS_ST & bUMS_SUSPEND) && !UIF_BUS_RST) PCON |= PD;
-}
-/* One uninterrupted frame. Only the low interval varies at byte boundaries. */
 static void send_frame(void) {
-#ifdef TOWER_HOST_TEST
-    ++test_frames;
-#else
-    __asm
-    mov dptr,#_frame
-    mov r5,#12
+  __asm
+  mov dptr,#_frame
+  mov r5,#12
 00001$:
-    movx a,@dptr
-    inc dptr
-    mov r6,#8
+  movx a,@dptr
+  inc dptr
+  mov r6,#8
 00002$:
-    rlc a
-    setb _DIN
-    .rept 3
-    nop
-    .endm
-    mov _DIN,c
-    .rept 5
-    nop
-    .endm
-    clr _DIN
-    .rept 7
-    nop
-    .endm
-    djnz r6,00002$
-    djnz r5,00001$
-    __endasm;
-#endif
+  rlc a
+  setb _DIN
+  .rept 3
+  nop
+  .endm
+  mov _DIN,c
+  .rept 5
+  nop
+  .endm
+  clr _DIN
+  .rept 7
+  nop
+  .endm
+  djnz r6,00002$
+  djnz r5,00001$
+  __endasm;
 }
-static void wait_low(uint16_t ticks) {
-    TR1=0; TF1=0;
-    TH1=(uint8_t)((0u-ticks)>>8); TL1=(uint8_t)(0u-ticks);
-    TR1=1;
-}
-static void display(void) {
-    uint8_t i;
-    if(!USB_ENUM_OK || !CDC_getDTR() || UIF_BUS_RST || UIF_SUSPEND || (USB_MIS_ST & bUMS_SUSPEND)) {
-        if(powered) { off(); dirty=1; }
-        return;
-    }
-    if(!dirty) return;
-    for(i=0;i<12 && !frame[i];i++);
-    if(i==12) { off(); dirty=0; return; }
-    if(!powered) { EN_N=0; powered=1; wait_low(4000); return; }
-    if(!TF1) return;
-    send_frame();
-    wait_low(1200);              /* 300 us latch */
-    dirty=0;
-}
-void main(void) {
-    EA=0;
 
-    CLK_config();
-    sound_clock_init();
-    TMOD=0x11;                    /* 16-bit timers at 4 MHz */
-    TF0=1;
-    clear_state();
-    USB_init();
-    for(;;) {
-        USB_interrupt();         /* service before each received byte */
-        sound_poll();
-        if(TF0) {
-            TR0=0; TH0=(65536u-40000u)>>8; TL0=(uint8_t)(65536u-40000u);
-            TF0=0; TR0=1; tick();
-        }
-        if(port_ready() && CDC_available()) feed(CDC_read());
-        display();
+static void sound_stop(void) {
+  PWM_CTRL = bPWM_CLR_ALL;
+  PWM2_ = 0;
+}
+
+static void rail_off(void) {
+  DIN = 0;
+  EN_N = 1;
+  powered = 0;
+}
+
+static void pixels_off(void) {
+  memset(frame, 0, sizeof(frame));
+  if (powered) {
+    send_frame();
+    delay_ms_raw(LATCH_DELAY_MS);
+  }
+  rail_off();
+}
+
+static void show_frame(void) {
+  uint8_t i;
+  uint8_t any = 0;
+  for (i = 0; i < FRAME_BYTES; i++) {
+    if (frame[i]) {
+      any = 1;
+      break;
     }
+  }
+  if (!any) {
+    pixels_off();
+    return;
+  }
+  if (!powered) {
+    DIN = 0;
+    EN_N = 0;
+    powered = 1;
+    delay_ms_usb(VPIX_SETTLE_MS);
+    send_frame();
+    delay_ms_usb(LATCH_DELAY_MS);
+  }
+  send_frame();
+  delay_ms_usb(LATCH_DELAY_MS);
+}
+
+static void beep(uint16_t hz, uint16_t ms) {
+  uint8_t div;
+  if (hz < TONE_MIN_HZ || hz > TONE_MAX_HZ || ms < TONE_MIN_MS || ms > TONE_MAX_MS) return;
+  div = (uint8_t)((PWM_CLOCK_DIV_BASE + hz / 2) / hz);
+  PWM_CTRL = bPWM_CLR_ALL;
+  PWM2_ = 0;
+  PWM_CK_SE = div;
+  PWM_CTRL = 0;
+  PWM_DATA2 = PWM_HALF_DUTY;
+  PWM_CTRL = bPWM2_OUT_EN;
+  delay_ms_usb(ms);
+  sound_stop();
+}
+
+static void play_chirp(uint8_t blocked) {
+  if (blocked) {
+    beep(CHIRP_BLOCKED_HZ1, CHIRP_BLOCKED_STEP_MS);
+    delay_ms_usb(CHIRP_BLOCKED_GAP_MS);
+    beep(CHIRP_BLOCKED_HZ2, CHIRP_BLOCKED_STEP_MS);
+    delay_ms_usb(CHIRP_BLOCKED_GAP_MS);
+    beep(CHIRP_BLOCKED_HZ3, CHIRP_BLOCKED_STEP_MS);
+    delay_ms_usb(CHIRP_BLOCKED_GAP_MS);
+    beep(CHIRP_BLOCKED_HZ4, CHIRP_BLOCKED_TAIL_MS);
+  } else {
+    beep(CHIRP_FINISHED_HZ1, CHIRP_FINISHED_STEP_MS);
+    delay_ms_usb(CHIRP_FINISHED_GAP_MS);
+    beep(CHIRP_FINISHED_HZ2, CHIRP_FINISHED_STEP_MS);
+    delay_ms_usb(CHIRP_FINISHED_GAP_MS);
+    beep(CHIRP_FINISHED_HZ3, CHIRP_FINISHED_STEP_MS);
+    delay_ms_usb(CHIRP_FINISHED_GAP_MS);
+    beep(CHIRP_FINISHED_HZ4, CHIRP_FINISHED_TAIL_MS);
+  }
+}
+
+void session_end(void) {
+  sound_stop();
+  rail_off();
+  memset(frame, 0, sizeof(frame));
+  line_len = 0;
+  line_discard = 0;
+  CDC_reset_buffers();
+}
+
+void sound_boundary(void) {
+  sound_stop();
+}
+
+void tower_suspend(void) {
+  sound_stop();
+  rail_off();
+}
+
+static void put_hex(uint8_t v) {
+  static const __code char hx[] = "0123456789ABCDEF";
+  CDC_write(hx[v >> 4]);
+  CDC_write(hx[v & 0x0F]);
+}
+
+static uint8_t parse_u16(uint8_t *pos, uint16_t *out) {
+  uint16_t v = 0;
+  uint8_t digits = 0;
+  char c;
+  while ((c = line_buf[*pos]) >= '0' && c <= '9') {
+    if (v > PARSE_MAX_VALUE) return 0;
+    v = v * 10u + (uint8_t)(c - '0');
+    (*pos)++;
+    digits = 1;
+  }
+  if (!digits) return 0;
+  *out = v;
+  return 1;
+}
+
+static void enter_bootloader(void) {
+  EA = 0;
+  sound_stop();
+  rail_off();
+  USB_CTRL = 0;
+  UDEV_CTRL = 0;
+  delay_ms_raw(BOOTLOADER_DETACH_MS);
+  TR0 = 0;
+  TR1 = 0;
+  TR2 = 0;
+  T2MOD = 0;
+  TMOD = 0;
+  ((void (*)(void))WCH_BOOTLOADER_ADDR)();
+}
+
+static void handle_line(void) {
+  uint8_t pos;
+  uint16_t a, b, c;
+
+  /* Only P writes to EP2 IN so write-only hosts never stall CDC IN. */
+  if (!strcmp(line_buf, "P")) {
+    CDC_print("OK P v3 ");
+    put_hex(USB_ENUM_OK ? 1 : 0);
+    CDC_write(' ');
+    put_hex(USB_MIS_ST);
+    CDC_write(' ');
+    put_hex(USB_INT_FG);
+    CDC_println("");
+    return;
+  }
+  if (!strcmp(line_buf, "O")) {
+    sound_stop();
+    pixels_off();
+    return;
+  }
+  if (!strcmp(line_buf, "C B")) {
+    play_chirp(1);
+    return;
+  }
+  if (!strcmp(line_buf, "C F")) {
+    play_chirp(0);
+    return;
+  }
+  if (!strcmp(line_buf, "BOOT")) {
+    enter_bootloader();
+    return;
+  }
+  if (line_buf[0] == 'S' && line_buf[1] == ' ') {
+    pos = 2;
+    if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
+    if (!parse_u16(&pos, &b) || line_buf[pos++] != ' ') return;
+    if (!parse_u16(&pos, &c) || line_buf[pos] != 0)     return;
+    if (a > MAX_CHANNEL_LEVEL) a = MAX_CHANNEL_LEVEL;
+    if (b > MAX_CHANNEL_LEVEL) b = MAX_CHANNEL_LEVEL;
+    if (c > MAX_CHANNEL_LEVEL) c = MAX_CHANNEL_LEVEL;
+    memset(frame, 0, sizeof(frame));
+    frame[PIX_D1_BLUE]  = (uint8_t)c;
+    frame[PIX_D2_GREEN] = (uint8_t)b;
+    frame[PIX_D3_RED]   = (uint8_t)a;
+    show_frame();
+    return;
+  }
+  if (line_buf[0] == 'T' && line_buf[1] == ' ') {
+    pos = 2;
+    if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
+    if (!parse_u16(&pos, &b) || line_buf[pos] != 0)     return;
+    beep(a, b);
+    return;
+  }
+}
+
+static void feed_char(char c) {
+  if (c == '\r') return;
+  if (c == '\n') {
+    if (!line_discard && line_len > 0) {
+      line_buf[line_len] = 0;
+      handle_line();
+    }
+    line_len = 0;
+    line_discard = 0;
+    return;
+  }
+  if (line_discard || c < ASCII_PRINTABLE_MIN || c > ASCII_PRINTABLE_MAX || line_len >= LINE_BUF_SIZE - 1) {
+    line_discard = 1;
+    return;
+  }
+  line_buf[line_len++] = c;
+}
+
+static void boot_sweep(void) {
+  delay_ms_usb(BOOT_SETTLE_MS);
+
+  memset(frame, 0, sizeof(frame));
+  frame[PIX_D1_BLUE] = BOOT_SWEEP_LEVEL;
+  show_frame();
+  delay_ms_usb(BOOT_SWEEP_STEP_MS);
+
+  memset(frame, 0, sizeof(frame));
+  frame[PIX_D2_GREEN] = BOOT_SWEEP_LEVEL;
+  show_frame();
+  delay_ms_usb(BOOT_SWEEP_STEP_MS);
+
+  memset(frame, 0, sizeof(frame));
+  frame[PIX_D3_RED] = BOOT_SWEEP_LEVEL;
+  show_frame();
+  delay_ms_usb(BOOT_SWEEP_STEP_MS);
+
+  memset(frame, 0, sizeof(frame));
+  frame[PIX_D1_BLUE] = BOOT_SWEEP_LEVEL;
+  frame[PIX_D2_GREEN] = BOOT_SWEEP_LEVEL;
+  frame[PIX_D3_RED] = BOOT_SWEEP_LEVEL;
+  show_frame();
+  beep(BOOT_SWEEP_HZ1, BOOT_SWEEP_MS1);
+  delay_ms_usb(BOOT_SWEEP_GAP_MS);
+  beep(BOOT_SWEEP_HZ2, BOOT_SWEEP_MS2);
+  delay_ms_usb(BOOT_SWEEP_ALL_MS);
+
+  pixels_off();
+}
+
+void main(void) {
+  EA = 0;
+  init_pins();
+  CLK_config();
+  T2MOD = bT0_CLK | bT1_CLK | bT2_CLK;
+  TMOD = 0x11;
+
+  /* Force a clean >50 ms SE0 USB detach so soft-reboots always re-enumerate on macOS. */
+  USB_CTRL = 0;
+  UDEV_CTRL = bUD_PD_DIS;
+  delay_ms_raw(USB_DETACH_MS);
+
+  memset(frame, 0, sizeof(frame));
+  USB_init();
+  boot_sweep();
+
+  for (;;) {
+    USB_interrupt();
+    if (CDC_available()) {
+      feed_char(CDC_read());
+    }
+  }
 }

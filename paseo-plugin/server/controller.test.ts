@@ -1,0 +1,297 @@
+import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CHIRP_COOLDOWN_MS, DEFAULT_BRIGHTNESS } from "../shared/constants";
+import {
+  DEFAULT_TOWER_SETTINGS,
+  type TowerSettingsSchema,
+  type TowerSettingsValues,
+  type TowerStatus,
+  type TowerTestAction,
+} from "../shared/contracts";
+import { startTowerController } from "./controller";
+import type { NormalizedWorkspace, ParseWorkspacesResult } from "./state";
+import type { TowerTransport } from "./usb";
+
+const POLL_MS = 1000;
+const TEST_HOLD_MS = 5000;
+const INITIAL_TIME_MS = 10_000;
+
+interface FakeHarness {
+  readonly server: PluginServerContext;
+  readonly transport: TowerTransport;
+  readonly sentLines: string[];
+  readonly setWorkspaces: (workspaces: readonly NormalizedWorkspace[]) => void;
+  readonly setConnected: (connected: boolean) => void;
+  readonly emitSettings: (values: TowerSettingsValues) => void;
+  readonly advanceClock: (deltaMs: number) => void;
+  readonly getStatusRpc: () => TowerStatus;
+  readonly callTestRpc: (
+    action: TowerTestAction,
+    apiEntries?: readonly unknown[],
+  ) => Promise<{ ok: boolean; message: string }>;
+  readonly resolveInitialSettings: (values: TowerSettingsValues) => void;
+  readonly closeCount: () => number;
+}
+
+const flushMicrotasks = async (): Promise<void> => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+};
+
+const createHarness = (
+  initialWorkspaces: readonly NormalizedWorkspace[],
+): FakeHarness => {
+  const mutable = {
+    workspaces: initialWorkspaces,
+    connected: true,
+    nowMs: INITIAL_TIME_MS,
+    closeCalls: 0,
+    settingsListener: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
+    resolveRead: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
+    statusHandler: null as (() => TowerStatus) | null,
+    testHandler: null as
+      | ((input: { action: TowerTestAction }, ctx: { paseo: PaseoApi }) => Promise<{ ok: boolean; message: string }>)
+      | null,
+  };
+
+  const sentLines: string[] = [];
+
+  const transport: TowerTransport = {
+    checkConnection: async () => mutable.connected,
+    sendLine: async (line) => {
+      sentLines.push(line);
+      mutable.connected = true;
+      return true;
+    },
+    getStatus: () => ({
+      connected: mutable.connected,
+      port: mutable.connected ? "/dev/cu.usbmodem1101" : null,
+      lastError: mutable.connected ? null : "Tower USB device disconnected",
+    }),
+    close: async () => {
+      mutable.closeCalls += 1;
+      mutable.connected = false;
+    },
+  };
+
+  const initialReadPromise = new Promise<PluginSettingsState<typeof TowerSettingsSchema>>((resolve) => {
+    mutable.resolveRead = resolve;
+  });
+
+  const server = {
+    registerSettings: () => ({
+      read: () => initialReadPromise,
+      subscribe: (listener: (state: PluginSettingsState<typeof TowerSettingsSchema>) => void) => {
+        mutable.settingsListener = listener;
+        return () => {
+          mutable.settingsListener = null;
+        };
+      },
+    }),
+    addHook: () => () => undefined,
+    handle: (contract: { readonly name: string }, handler: unknown) => {
+      if (contract.name === "tower.status") {
+        mutable.statusHandler = handler as () => TowerStatus;
+      }
+      if (contract.name === "tower.test") {
+        mutable.testHandler = handler as (
+          input: { action: TowerTestAction },
+          ctx: { paseo: PaseoApi },
+        ) => Promise<{ ok: boolean; message: string }>;
+      }
+    },
+  } as unknown as PluginServerContext;
+
+  const fetchWorkspaces = async (): Promise<ParseWorkspacesResult> => ({
+    ok: true,
+    workspaces: mutable.workspaces,
+  });
+
+  return {
+    server,
+    transport,
+    sentLines,
+    setWorkspaces: (workspaces) => {
+      mutable.workspaces = workspaces;
+    },
+    setConnected: (connected) => {
+      mutable.connected = connected;
+    },
+    emitSettings: (values) => {
+      mutable.settingsListener?.({ status: "ready", values, revision: "rev-2" });
+    },
+    advanceClock: (deltaMs) => {
+      mutable.nowMs += deltaMs;
+    },
+    getStatusRpc: () => {
+      if (!mutable.statusHandler) {
+        throw new Error("tower.status handler not registered");
+      }
+      return mutable.statusHandler();
+    },
+    callTestRpc: async (action, apiEntries = []) => {
+      if (!mutable.testHandler) {
+        throw new Error("tower.test handler not registered");
+      }
+      const fakePaseo = {
+        workspaces: {
+          list: async () => ({ entries: apiEntries }),
+        },
+      } as unknown as PaseoApi;
+      return mutable.testHandler({ action }, { paseo: fakePaseo });
+    },
+    resolveInitialSettings: (values) => {
+      mutable.resolveRead?.({ status: "ready", values, revision: "rev-1" });
+    },
+    closeCount: () => mutable.closeCalls,
+    ...((): { readonly _start: (s: PluginServerContext) => () => Promise<void> } => ({
+      _start: (s) =>
+        startTowerController(s, {
+          transport,
+          fetchWorkspaces,
+          now: () => mutable.nowMs,
+          pollIntervalMs: POLL_MS,
+          testHoldMs: TEST_HOLD_MS,
+          coldWakeResendMs: 0,
+        }),
+    }))(),
+  } as FakeHarness & { readonly _start: (s: PluginServerContext) => () => Promise<void> };
+};
+
+const startWithHarness = (
+  initialWorkspaces: readonly NormalizedWorkspace[],
+): { readonly harness: FakeHarness; readonly dispose: () => Promise<void> } => {
+  const harness = createHarness(initialWorkspaces) as FakeHarness & {
+    readonly _start: (s: PluginServerContext) => () => Promise<void>;
+  };
+  const dispose = harness._start(harness.server);
+  return { harness, dispose };
+};
+
+const ws = (
+  id: string,
+  status: string,
+  background = false,
+): NormalizedWorkspace => ({
+  id,
+  status,
+  background,
+  archived: false,
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("startTowerController", () => {
+  it("waits for initial settings before sending the first command and honors enabled=false", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+    expect(harness.sentLines).toEqual([]);
+
+    harness.resolveInitialSettings({ ...DEFAULT_TOWER_SETTINGS, enabled: false });
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual(["O\n"]);
+
+    await dispose();
+    expect(harness.closeCount()).toBe(1);
+  });
+
+  it("tracks running -> attention (with chirp) -> done (off) and respects chirp cooldown except blocked", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running"), ws("w2", "running")]);
+
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
+
+    harness.setWorkspaces([ws("w1", "attention"), ws("w2", "running")]);
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines).toEqual([
+      `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
+      `S 0 ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS}\n`,
+      "C F\n",
+    ]);
+
+    /* Second finished chirp within cooldown is suppressed */
+    harness.setWorkspaces([ws("w1", "attention"), ws("w2", "attention")]);
+    harness.advanceClock(CHIRP_COOLDOWN_MS / 2);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines).toEqual([
+      `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
+      `S 0 ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS}\n`,
+      "C F\n",
+      `S 0 ${DEFAULT_BRIGHTNESS} 0\n`,
+    ]);
+
+    /* Blocked chirp overrides cooldown */
+    harness.setWorkspaces([ws("w1", "needs_input"), ws("w2", "attention")]);
+    harness.advanceClock(100);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe("C B\n");
+
+    /* Moving both to done turns off immediately with no chirp */
+    harness.setWorkspaces([ws("w1", "done"), ws("w2", "done")]);
+    harness.advanceClock(POLL_MS * 2);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe("O\n");
+
+    await dispose();
+  });
+
+  it("holds hardware test previews for TEST_HOLD_MS and clears immediately on sync", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
+
+    const res = await harness.callTestRpc("blocked");
+    expect(res.ok).toBe(true);
+    expect(harness.sentLines.at(-1)).toBe(`S ${DEFAULT_BRIGHTNESS} 0 0\n`);
+
+    /* Poll during hold window does not clobber the red test preview */
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe(`S ${DEFAULT_BRIGHTNESS} 0 0\n`);
+
+    /* Sync Live cancels hold immediately and restores Blue */
+    const syncRes = await harness.callTestRpc("sync", [
+      { workspaceId: "w1", status: "running", background: false },
+    ]);
+    expect(syncRes.ok).toBe(true);
+    expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS}\n`);
+
+    await dispose();
+  });
+
+  it("re-pushes steady lights after USB detach/reattach and re-evaluates on includeBackground toggle", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running"), ws("bg1", "attention", true)]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
+
+    /* Simulate USB unplug/replug while workspace status is unchanged */
+    harness.setConnected(false);
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines).toEqual([
+      `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
+      `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
+    ]);
+
+    /* Enabling includeBackground immediately turns Green on too */
+    harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, includeBackground: true });
+    await flushMicrotasks();
+    expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS}\n`);
+
+    await dispose();
+  });
+});

@@ -1,1 +1,0 @@
-Audio register checks passed: reset, configured DTR gate, pulse, timeout, mute, suspend, fresh request, close, deconfiguration, bus reset

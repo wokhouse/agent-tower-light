@@ -1,148 +1,137 @@
-// ===================================================================================
-// Basic USB CDC Functions for CH551, CH552 and CH554                         * v1.5 *
-// ===================================================================================
-
 #include "usb_cdc.h"
 
-// ===================================================================================
-// Variables and Defines
-// ===================================================================================
-
-// Initialize line coding
 __xdata CDC_LINE_CODING_TYPE CDC_lineCoding = {
-  .baudrate = 115200,       // baudrate 115200
-  .stopbits = 0,            // 1 stopbit
-  .parity   = 0,            // no parity
-  .databits = 8             // 8 databits
+  .baudrate = 115200,
+  .stopbits = 0,
+  .parity   = 0,
+  .databits = 8
 };
 
-// Variables
-volatile __xdata uint8_t CDC_controlLineState = 0;  // control line state
-volatile __xdata uint8_t CDC_readByteCount = 0;     // number of data bytes in IN buffer
-volatile __xdata uint8_t CDC_readPointer   = 0;     // data pointer for fetching
-volatile __xdata uint8_t CDC_writePointer  = 0;     // data pointer for writing
-volatile __bit CDC_writeBusyFlag = 0;               // flag of whether upload pointer is busy
+volatile __xdata uint8_t CDC_controlLineState = 0;
+volatile __xdata uint8_t CDC_readByteCount    = 0;
+volatile __xdata uint8_t CDC_readPointer      = 0;
+volatile __xdata uint8_t CDC_writePointer     = 0;
+volatile __bit           CDC_writeBusyFlag    = 0;
 
-// CDC class requests
-#define SET_LINE_CODING         0x20  // host configures line coding
-#define GET_LINE_CODING         0x21  // host reads configured line coding
-#define SET_CONTROL_LINE_STATE  0x22  // generates RS-232/V.24 style control signals
-#define SEND_BREAK              0x23  // send break
+#define SET_LINE_CODING         0x20
+#define GET_LINE_CODING         0x21
+#define SET_CONTROL_LINE_STATE  0x22
+#define CDC_TX_WAIT_GUARD       8000u
 
-// ===================================================================================
-// Front End Functions
-// ===================================================================================
+static uint8_t cdc_wait_tx_ready(void) {
+  uint16_t guard = CDC_TX_WAIT_GUARD;
+  while (CDC_writeBusyFlag && --guard) {
+    USB_interrupt();
+  }
+  return !CDC_writeBusyFlag;
+}
 
-// Flush the OUT buffer (upload to host)
 void CDC_flush(void) {
-  if(!CDC_writeBusyFlag && CDC_writePointer) {    // not busy and buffer not empty?
-    CDC_writeBusyFlag = 1;                        // busy for now
-    UEP2_T_LEN = CDC_writePointer;                // number of bytes to upload
-    UEP2_CTRL  = (UEP2_CTRL & ~MASK_UEP_T_RES)
-               | UEP_T_RES_ACK;                   // upload data to host
-    CDC_writePointer = 0;                         // reset write pointer
+  if (!CDC_writeBusyFlag && CDC_writePointer) {
+    CDC_writeBusyFlag = 1;
+    UEP2_T_LEN = CDC_writePointer;
+    UEP2_CTRL  = (UEP2_CTRL & ~MASK_UEP_T_RES) | UEP_T_RES_ACK;
+    CDC_writePointer = 0;
   }
 }
 
-// Write single character to OUT buffer
 void CDC_write(char c) {
-  while(CDC_writeBusyFlag);                       // wait for ready to write
-  EP2_buffer[64 + CDC_writePointer++] = c;        // write character to buffer
-  if(CDC_writePointer == EP2_SIZE) CDC_flush();   // flush if buffer full
+  if (!cdc_wait_tx_ready()) return;
+  EP2_buffer[EP2_SIZE + CDC_writePointer++] = c;
+  if (CDC_writePointer == EP2_SIZE) CDC_flush();
 }
 
-// Write string to OUT buffer
 void CDC_print(char* str) {
-  while(*str) CDC_write(*str++);                  // write each char of string
+  if (!cdc_wait_tx_ready()) return;
+  while (*str) {
+    if (!cdc_wait_tx_ready()) return;
+    EP2_buffer[EP2_SIZE + CDC_writePointer++] = *str++;
+    if (CDC_writePointer == EP2_SIZE) CDC_flush();
+  }
 }
 
-// Write string with newline to OUT buffer and flush
 void CDC_println(char* str) {
-  CDC_print(str);                                 // write string
-  CDC_write('\n');                                // write new line
-  CDC_flush();                                    // flush OUT buffer
+  if (!cdc_wait_tx_ready()) return;
+  CDC_print(str);
+  CDC_write('\n');
+  CDC_flush();
 }
 
-// Read single character from IN buffer
 char CDC_read(void) {
   char data;
-  while(!CDC_readByteCount);                      // wait for data
-  data = EP2_buffer[CDC_readPointer++];           // get character
-  if(--CDC_readByteCount == 0)                    // dec number of bytes in buffer
-    UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_R_RES)
-              | UEP_R_RES_ACK;                    // request new data if empty
+  while (!CDC_readByteCount);
+  data = EP2_buffer[CDC_readPointer++];
+  if (--CDC_readByteCount == 0) {
+    UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
+  }
   return data;
 }
 
-// ===================================================================================
-// CDC-Specific USB Handler Functions
-// ===================================================================================
-
-// Setup/reset CDC endpoints
-void CDC_EP_init(void) {
-  UEP1_DMA    = (uint16_t)(uintptr_t)EP1_buffer;  // EP1 data transfer address
-  UEP2_DMA    = (uint16_t)(uintptr_t)EP2_buffer;  // EP2 data transfer address
-  UEP1_CTRL   = bUEP_AUTO_TOG                     // EP1 Auto flip sync flag
-              | UEP_T_RES_NAK;                    // EP1 IN transaction returns NAK
-  UEP2_CTRL   = bUEP_AUTO_TOG                     // EP2 Auto flip sync flag
-              | UEP_T_RES_NAK                     // EP2 IN transaction returns NAK
-              | UEP_R_RES_ACK;                    // EP2 OUT transaction returns ACK
-  UEP2_3_MOD  = bUEP2_RX_EN | bUEP2_TX_EN;        // EP2 double buffer (0x0C)
-  UEP4_1_MOD  = bUEP1_TX_EN;                      // EP1 TX enable (0x40)
-  UEP1_T_LEN  = 0;                                // EP1 nothing to send
-  UEP2_T_LEN  = 0;                                // EP2 nothing to send
-  CDC_readByteCount = 0;                          // reset received bytes counter
-  CDC_writeBusyFlag = 0;                          // reset write busy flag
+void CDC_reset_buffers(void) {
+  CDC_readByteCount = 0;
+  CDC_readPointer   = 0;
+  CDC_writePointer  = 0;
+  CDC_writeBusyFlag = 0;
+  CDC_controlLineState = 0;
+  UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_ACK;
 }
 
-// Handle CLASS SETUP requests
+void CDC_EP_init(void) {
+  UEP1_DMA    = (uint16_t)(uintptr_t)EP1_buffer;
+  UEP2_DMA    = (uint16_t)(uintptr_t)EP2_buffer;
+  UEP1_CTRL   = bUEP_AUTO_TOG | UEP_T_RES_NAK;
+  UEP2_CTRL   = bUEP_AUTO_TOG | UEP_T_RES_NAK | UEP_R_RES_ACK;
+  UEP2_3_MOD  = bUEP2_RX_EN | bUEP2_TX_EN;
+  UEP4_1_MOD  = bUEP1_TX_EN;
+  UEP1_T_LEN  = 0;
+  UEP2_T_LEN  = 0;
+  CDC_readByteCount = 0;
+  CDC_readPointer   = 0;
+  CDC_writePointer  = 0;
+  CDC_writeBusyFlag = 0;
+}
+
 uint8_t CDC_control(void) {
   uint8_t i;
-  switch(USB_SetupReq) {
-    case GET_LINE_CODING:                         // 0x21  currently configured
-      if(USB_SetupTyp != 0xa1 || USB_SetupLen != 7) return 0xff;
-      for(i=0; i<sizeof(CDC_lineCoding); i++)
-        EP0_buffer[i] = ((uint8_t*)&CDC_lineCoding)[i]; // transmit line coding to host
+  switch (USB_SetupReq) {
+    case GET_LINE_CODING:
+      if (USB_SetupTyp != 0xa1 || USB_SetupLen != sizeof(CDC_lineCoding)) return 0xff;
+      for (i = 0; i < sizeof(CDC_lineCoding); i++) {
+        EP0_buffer[i] = ((uint8_t*)&CDC_lineCoding)[i];
+      }
       return sizeof(CDC_lineCoding);
-    case SET_CONTROL_LINE_STATE:                  // 0x22  generates RS-232/V.24 style control signals
-      if(USB_SetupTyp != 0x21 || USB_SetupLen || USB_SetupBuf->wIndexL || USB_SetupBuf->wIndexH) return 0xff;
-      if(!(EP0_buffer[2] & 1)) session_end();
-      CDC_controlLineState = EP0_buffer[2];       // read control line state
+    case SET_CONTROL_LINE_STATE:
+      if (USB_SetupTyp != 0x21 || USB_SetupLen) return 0xff;
+      CDC_controlLineState = EP0_buffer[2];
       return 0;
-    case SET_LINE_CODING:                         // 0x20  Configure
-      if(USB_SetupTyp != 0x21 || USB_SetupLen != 7) return 0xff;
-      return 0;            
+    case SET_LINE_CODING:
+      if (USB_SetupTyp != 0x21 || USB_SetupLen != sizeof(CDC_lineCoding)) return 0xff;
+      return 0;
     default:
-      return 0xff;                                // command not supported
+      return 0xff;
   }
 }
 
-// Endpoint 0 CLASS OUT handler
 void CDC_EP0_OUT(void) {
   uint8_t i;
-  if(USB_SetupReq == SET_LINE_CODING) {           // set line coding
-    for(i=0; i<((sizeof(CDC_lineCoding)<=USB_RX_LEN)?sizeof(CDC_lineCoding):USB_RX_LEN); i++)
-      ((uint8_t*)&CDC_lineCoding)[i] = EP0_buffer[i];      // receive line coding from host
+  if (USB_SetupReq == SET_LINE_CODING) {
+    uint8_t n = sizeof(CDC_lineCoding) <= USB_RX_LEN ? sizeof(CDC_lineCoding) : USB_RX_LEN;
+    for (i = 0; i < n; i++) {
+      ((uint8_t*)&CDC_lineCoding)[i] = EP0_buffer[i];
+    }
   }
   UEP0_CTRL = bUEP_T_TOG | UEP_T_RES_ACK | UEP_R_RES_ACK;
 }
 
-// Endpoint 1 IN handler
-// No handling is actually necessary here, the auto-NAK is sufficient.
-
-// Endpoint 2 IN handler (bulk data transfer to host completed)
 void CDC_EP2_IN(void) {
-  UEP2_CTRL  = (UEP2_CTRL & ~MASK_UEP_T_RES)
-             | UEP_T_RES_NAK;                     // -> respond NAK for now
-  CDC_writeBusyFlag = 0;                          // clear busy flag
+  UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_T_RES) | UEP_T_RES_NAK;
+  CDC_writeBusyFlag = 0;
 }
 
-// Endpoint 2 OUT handler (bulk data transfer from host completed)
 void CDC_EP2_OUT(void) {
-  if(USB_ENUM_OK && CDC_getDTR() && U_TOG_OK && USB_RX_LEN && USB_RX_LEN <= EP2_SIZE) {
-    UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_R_RES)
-              | UEP_R_RES_NAK;                    // not ready to receive more for now
-    CDC_readByteCount = USB_RX_LEN;               // set number of received data bytes
-    CDC_readPointer   = 0;                        // reset read pointer for fetching
+  if (USB_ENUM_OK && USB_RX_LEN && USB_RX_LEN <= EP2_SIZE) {
+    UEP2_CTRL = (UEP2_CTRL & ~MASK_UEP_R_RES) | UEP_R_RES_NAK;
+    CDC_readByteCount = USB_RX_LEN;
+    CDC_readPointer   = 0;
   }
 }

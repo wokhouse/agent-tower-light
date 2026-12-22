@@ -1,0 +1,8 @@
+{
+  "id": "agent-tower-light",
+  "name": "Agent Tower Light",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.5"
+  }
+}
