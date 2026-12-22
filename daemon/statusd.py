@@ -49,6 +49,7 @@ ACTIONS = {"CLEAR", "IDLE", "WHITE", "PAIR", "SCAN", "HELP"}
 log = logging.getLogger("statusd")
 
 pending_settings: dict[str, str] = {}  # At most the latest unsent value per setting.
+sound_enabled: bool | None = None  # No sound commands to older boards unless requested.
 lock = threading.RLock()
 ser: dict[str, Any] = {"port": None}
 hermes_board = HermesBoard()
@@ -81,6 +82,8 @@ def send(line: str) -> bool:
 def restore_board() -> bool:
     """Clear the board and rebuild it without replay of raw requests. Hold lock."""
     if not send("CLEAR"):
+        return False
+    if sound_enabled is not None and not send("SOUND ON" if sound_enabled else "SOUND OFF"):
         return False
     for command, line in list(pending_settings.items()):
         if not send(line):
@@ -124,14 +127,17 @@ def serial_loop(port: str) -> None:
 class Handler(BaseHTTPRequestHandler):
     timeout = 2
 
-    def _local_hermes_client(self):
+    def _local_client(self):
         return self.client_address[0] == "127.0.0.1" and self.headers.get("Origin") is None
 
     def do_POST(self):
+        if self.path.startswith(("/tone/", "/sound/")):
+            self._sound_control()
+            return
         if self.path != "/hermes":
             self.send_error(404)
             return
-        if not self._local_hermes_client():
+        if not self._local_client():
             self.send_error(403)
             return
         if self.headers.get_content_type() != "application/json":
@@ -146,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise ValueError("invalid snapshot")
             with lock:
-                hermes_board.receive(data.get("source"), data.get("rows"))
+                hermes_board.receive(data.get("source"), data.get("rows"), data.get("viewed_completion"))
                 hermes_board.sync(send)
         except (ValueError, TimeoutError, RecursionError):
             self.send_error(400, "Invalid Hermes snapshot")
@@ -154,9 +160,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def _sound_control(self):
+        global sound_enabled
+        if not self._local_client():
+            self.send_error(403)
+            return
+        if self.path in ("/sound/on", "/sound/off"):
+            with lock:
+                sound_enabled = self.path == "/sound/on"
+                ok = send("SOUND ON" if sound_enabled else "SOUND OFF")
+        elif self.path == "/tone/stop":
+            ok = send("TONE STOP")
+        else:
+            match = re.fullmatch(r"/tone/([0-9]{1,4})/([0-9]{1,4})", self.path)
+            if not match:
+                self.send_error(400, "Invalid sound command")
+                return
+            hz, ms = map(int, match.groups())
+            if not (400 <= hz <= 5000 and 10 <= ms <= 1000):
+                self.send_error(400, "Tone out of range")
+                return
+            with lock:
+                if not sound_enabled:
+                    self.send_error(409, "Sound is off")
+                    return
+                ok = send(f"TONE {hz} {ms}")
+        self._command_result(ok)
+
     def do_GET(self):
+        if self.path == "/sound":
+            if not self._local_client():
+                self.send_error(403)
+                return
+            with lock:
+                body = json.dumps({"enabled": bool(sound_enabled), "serial_connected": ser["port"] is not None}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/hermes":
-            if not self._local_hermes_client():
+            if not self._local_client():
                 self.send_error(403)
                 return
             with lock:
@@ -185,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             # Ignore the optional legacy NEW title. It never leaves the host.
             with lock:
                 accepted = hermes_board.update_manual(sid, MANUAL[cmd])
-                flash = sid if cmd == "ATTN" else None
+                flash = sid if cmd in {"ATTN", "DONE", "ERR"} else None
                 ok = accepted and ser["port"] is not None and hermes_board.sync(send, flash_manual=flash)
             if not accepted:
                 self.send_error(409, "Manual row limit reached")

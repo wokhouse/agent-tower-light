@@ -25,6 +25,9 @@ class HermesTransportTest(unittest.TestCase):
         self.serial = SerialRecorder()
         statusd.ser["port"] = self.serial
         statusd.pending_settings.clear()
+        self.sound_setting = patch.object(statusd, "sound_enabled", None, create=True)
+        self.sound_setting.start()
+        self.addCleanup(self.sound_setting.stop)
         statusd.hermes_board = HermesBoard()
         self.server = HTTPServer(("127.0.0.1", 0), statusd.Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -38,12 +41,72 @@ class HermesTransportTest(unittest.TestCase):
         self.server.server_close()
         statusd.ser["port"] = None
 
+    def sound_request(self, method, path, **kwargs):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=3)
+        try:
+            conn.request(method, path, **kwargs)
+            with conn.getresponse() as response:
+                return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_sound_session_controls_and_one_shot(self):
+        status, body = self.sound_request("GET", "/sound")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["enabled"])
+        self.assertEqual(self.sound_request("POST", "/tone/4000/80")[0], 409)
+        self.assertEqual(self.sound_request("POST", "/sound/on")[0], 200)
+        self.assertEqual(self.sound_request("POST", "/tone/4000/80")[0], 200)
+        self.assertEqual(self.sound_request("POST", "/tone/stop")[0], 200)
+        self.assertEqual(self.sound_request("POST", "/sound/off")[0], 200)
+        self.assertEqual(self.serial.lines, ["SOUND ON", "TONE 4000 80", "TONE STOP", "SOUND OFF"])
+
+    def test_reconnect_restores_opt_in_but_never_replays_notes(self):
+        self.assertEqual(self.sound_request("POST", "/sound/on")[0], 200)
+        statusd.ser["port"] = None
+        self.assertEqual(self.sound_request("POST", "/tone/3906/80")[0], 503)
+        statusd.hermes_board.update_manual("HOST-KEY", "ERR")
+        self.serial.lines.clear()
+        statusd.ser["port"] = self.serial
+        self.assertTrue(statusd.restore_board())
+        self.assertEqual(self.serial.lines, ["CLEAR", "SOUND ON", "ROW T1 ERR"])
+        statusd.ser["port"] = None
+        self.assertEqual(self.sound_request("POST", "/sound/off")[0], 503)
+        self.serial.lines.clear()
+        statusd.ser["port"] = self.serial
+        self.assertTrue(statusd.restore_board())
+        self.assertEqual(self.serial.lines, ["CLEAR", "SOUND OFF", "ROW T1 ERR"])
+
+    def test_registered_tower_sound_tool_uses_local_api(self):
+        tools = {}
+        ctx = SimpleNamespace(get_config=lambda *_: self.server.server_address[1],
+                              register_tool=lambda **kw: tools.update({kw["name"]: kw}),
+                              register_hook=lambda *_: None, on_unload=lambda *_: None)
+        with patch.object(plugin.StatusBridge, "start"):
+            plugin.register(ctx)
+        self.assertIn("tower_sound", tools)
+        call = lambda **args: json.loads(tools["tower_sound"]["handler"](args))
+        self.assertFalse(call(action="status")["enabled"])
+        self.assertIn("error", call(action="tone", hz=4000, ms=80))
+        self.assertTrue(call(action="enable")["sent"])
+        self.assertTrue(call(action="tone", hz=4000, ms=80)["sent"])
+        self.assertIn("error", call(action="tone", hz="4000/80", ms=80))
+        self.assertTrue(call(action="mute")["sent"])
+        self.assertEqual(self.serial.lines, ["SOUND ON", "TONE 4000 80", "SOUND OFF"])
+
+    def test_sound_rejects_browser_and_invalid_tones(self):
+        self.assertEqual(self.sound_request("POST", "/sound/on", headers={"Origin": "https://example.org"})[0], 403)
+        for route in ("/tone/399/80", "/tone/5001/80", "/tone/400/9", "/tone/400/1001", "/tone/400/20/more", "/tone/400/20%0aCLEAR"):
+            with self.subTest(route=route):
+                self.assertEqual(self.sound_request("POST", route)[0], 400)
+        self.assertEqual(self.serial.lines, [])
+
     def test_hermes_hooks_send_only_anonymous_state_counts(self):
         hooks = self.bridge.hooks()
         events = [("on_session_open", {}, []), ("pre_llm_call", {"turn_id": "t"}, ["ROW T1 RUN"]),
-                  ("on_human_input_request", {"request_id": "p"}, ["ROW T1 ATTN"]),
+                  ("on_human_input_request", {"request_id": "p"}, ["ROW T1 ATTN", "PULSE RED"]),
                   ("on_human_input_resolved", {"request_id": "p"}, ["ROW T1 RUN"]),
-                  ("on_session_end", {"turn_id": "t", "completed": True}, ["ROW T1 DONE"]),
+                  ("on_session_end", {"turn_id": "t", "completed": True}, ["ROW T1 DONE", "PULSE GREEN"]),
                   ("on_session_delete", {}, ["DROP T1"])]
         for event, fields, expected in events:
             with self.subTest(event=event):
@@ -53,6 +116,15 @@ class HermesTransportTest(unittest.TestCase):
                 self.assertEqual(self.serial.lines, expected)
                 self.serial.lines.clear()
 
+    def test_viewed_completion_pulses_green_without_a_done_row(self):
+        self.bridge.session_viewers = lambda: [{"can_alert": True, "idle_seconds": 0}]
+        self.bridge.track("pre_llm_call", session_id="s", turn_id="t")
+        self.assertTrue(self.bridge._publish(self.bridge.snapshot()))
+        self.bridge.track("on_session_end", session_id="s", turn_id="t", completed=True)
+        self.assertTrue(self.bridge._publish(self.bridge.snapshot()))
+        self.assertTrue(self.bridge._publish(self.bridge.snapshot()))
+        self.assertEqual(self.serial.lines, ["ROW T1 RUN", "DROP T1", "PULSE GREEN"])
+
     def test_manual_routes_keep_ids_and_legacy_titles_off_usb(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=3)
         self.addCleanup(conn.close)
@@ -61,7 +133,7 @@ class HermesTransportTest(unittest.TestCase):
             with conn.getresponse() as response:
                 self.assertEqual(response.status, 200)
                 response.read()
-        self.assertEqual(self.serial.lines, ["ROW T1 RUN", "ROW T1 DONE", "ROW T2 DONE", "DROP T2"])
+        self.assertEqual(self.serial.lines, ["ROW T1 RUN", "ROW T1 DONE", "PULSE GREEN", "ROW T2 DONE", "PULSE GREEN", "DROP T2"])
 
     def test_reconnect_rebuilds_counts_without_replay_of_titles_or_ids(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=3)
@@ -99,7 +171,7 @@ class HermesTransportTest(unittest.TestCase):
             with conn.getresponse() as response:
                 self.assertEqual(response.status, 200)
                 response.read()
-        self.assertEqual(self.serial.lines, ["ROW T1 RUN", "ROW T2 DONE", "CLEAR", "ROW T1 RUN"])
+        self.assertEqual(self.serial.lines, ["ROW T1 RUN", "ROW T2 DONE", "PULSE GREEN", "CLEAR", "ROW T1 RUN"])
 
     def test_serial_poll_reconnects_after_sync_error(self):
         class EndOfCheck(Exception):
@@ -136,7 +208,7 @@ class HermesTransportTest(unittest.TestCase):
             with conn.getresponse() as response:
                 self.assertEqual(response.status, 200)
                 response.read()
-        self.assertEqual(self.serial.lines, ["ROW T1 ATTN", "ATTN T1"])
+        self.assertEqual(self.serial.lines, ["ROW T1 ATTN", "PULSE RED", "PULSE RED"])
 
     def test_invalid_bulb_settings_do_not_write_to_usb(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=3)

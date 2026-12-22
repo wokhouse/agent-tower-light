@@ -6,12 +6,14 @@ from dataclasses import dataclass
 
 
 PRIORITY = {"ERR": 0, "ATTN": 1, "RUN": 2, "DONE": 3, "IDLE": 4}
-STATES = ("ERR", "DONE", "RUN", "ATTN")  # Send new attention slots last so they flash.
+STATES = ("ERR", "DONE", "RUN", "ATTN")
+PULSE_STATES = {"ERR", "ATTN", "DONE"}
 DISPLAY_ROWS = 8
 BOARD_ROWS = 12  # ASL_MAX_SESSIONS in the firmware.
 MANUAL_ROWS = BOARD_ROWS - DISPLAY_ROWS
 SOURCE_LIMIT = 64
 LEASE_SECONDS = 20
+VIEWED_PULSE_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -43,7 +45,8 @@ class HermesBoard:
         self.sources = {}
         self._manual = {}
         self._slots: dict[int, str] = {}
-        self._sent_attention = set()
+        self._sent_signals = set()
+        self._sent_viewed = set()
 
     def update_manual(self, sid, state):
         if state is None:
@@ -57,7 +60,7 @@ class HermesBoard:
     def clear_manual(self):
         self._manual.clear()
 
-    def receive(self, source, data):
+    def receive(self, source, data, viewed_completion=None):
         if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{32}", source):
             raise ValueError("invalid source")
         if not isinstance(data, list) or len(data) > DISPLAY_ROWS:
@@ -70,16 +73,22 @@ class HermesBoard:
         rows = [row for row, item in zip(rows, data)
                 if row.state in {"RUN", "ATTN", "ERR"} or item.get("title") != f"Subagent {row.id[1:]}"]
         self._expire()
-        if not rows:
+        if viewed_completion is not None:
+            if type(viewed_completion) not in (int, float):
+                raise ValueError("invalid completion timestamp")
+            now = self.clock()
+            if not now - VIEWED_PULSE_SECONDS <= viewed_completion <= now:
+                viewed_completion = None
+        if not rows and viewed_completion is None:
             self.sources.pop(source, None)
             return
         if source not in self.sources and len(self.sources) >= SOURCE_LIMIT:
             raise ValueError("too many sources")
-        self.sources[source] = (self.clock() + LEASE_SECONDS, rows)
+        self.sources[source] = (self.clock() + LEASE_SECONDS, rows, viewed_completion)
 
     def _expire(self):
         now = self.clock()
-        for source, (expires, _) in list(self.sources.items()):
+        for source, (expires, _, _) in list(self.sources.items()):
             if expires <= now:
                 del self.sources[source]
 
@@ -87,7 +96,7 @@ class HermesBoard:
         self._expire()
         # Prefer the most urgent copy when two Hermes processes report one session.
         snapshots = sorted(self.sources.values(), key=lambda entry: -entry[0])
-        rows = sorted((row for _, rows in snapshots for row in rows if row.state != "IDLE"),
+        rows = sorted((row for _, rows, _ in snapshots for row in rows if row.state != "IDLE"),
                       key=lambda row: PRIORITY[row.state])
         unique = {}
         for row in rows:
@@ -95,12 +104,15 @@ class HermesBoard:
         selected = [(("hermes", sid), state) for sid, state in list(unique.items())[:DISPLAY_ROWS]]
         selected.extend((("manual", sid), state) for sid, state in self._manual.items())
         counts: dict[str, int] = dict.fromkeys(STATES, 0)
-        attention = set()
+        signals = set()
         for key, state in selected:
             counts[state] += 1
-            if state == "ATTN":
-                attention.add(key)
-        return counts, attention
+            if state in PULSE_STATES:
+                signals.add((key, state))
+        now = self.clock()
+        viewed = {(source, stamp) for source, (_, _, stamp) in self.sources.items()
+                  if stamp is not None and now - stamp <= VIEWED_PULSE_SECONDS}
+        return counts, signals, viewed
 
     def desired(self):
         return self._display()[0]
@@ -115,9 +127,11 @@ class HermesBoard:
     def sync(self, send, *, reset=False, flash_manual=None):
         if reset:
             self._slots.clear()
-            self._sent_attention.clear()
-        desired, attention = self._display()
-        flash = bool(attention - self._sent_attention) or ("manual", flash_manual) in attention
+        desired, signals, viewed = self._display()
+        pulses = {state for key, state in signals - self._sent_signals}
+        pulses.update(state for key, state in signals if key == ("manual", flash_manual))
+        if viewed - self._sent_viewed:
+            pulses.add("DONE")
 
         # Keep slots that match the new counts. Reuse surplus slots before
         # allocating new ones so one state transition does not turn the bulb off.
@@ -138,11 +152,13 @@ class HermesBoard:
             if not send(f"ROW T{slot} {state}"):
                 return False
             self._slots[slot] = state
-        # A new ATTN slot already flashes. If the count did not grow, the
-        # firmware can flash again without changing an existing slot's state.
-        if flash and not needed["ATTN"]:
-            slot = min((slot for slot, state in self._slots.items() if state == "ATTN"), default=None)
-            if slot is not None and not send(f"ATTN T{slot}"):
+        # Restore counts only on reconnect. A pulse is not persistent state.
+        if not reset:
+            if pulses & {"ATTN", "ERR"} and not send("PULSE RED"):
                 return False
-        self._sent_attention = attention
+            if "DONE" in pulses and not send("PULSE GREEN"):
+                self._sent_signals = {signal for signal in signals if signal[1] != "DONE"}
+                return False
+        self._sent_signals = signals
+        self._sent_viewed = viewed
         return True

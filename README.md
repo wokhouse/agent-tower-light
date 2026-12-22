@@ -151,7 +151,57 @@ command is not `cc`.
 The renderer writes `tower_active.png` and `tower_idle.png` in `previews/`. It
 uses the firmware's dimensions, colors, and font.
 
-## Planned features
+## Sound on the wired CH552G tower
 
-- Optional Zigbee bulb alerts for use away from the desk. The firmware has
-  experimental bulb control, but the LCD tower does not require a bulb.
+The sound-board revision adds a Murata `PKLCS1212E4001-R1` piezo. The LCD desk board and earlier PCB revisions do not have this part. Use the CH552G sound firmware for this board. No computer speaker or audio driver is necessary.
+
+Sound starts off. Ask Hermes to enable tower sound, play a test tone, or mute the tower. The `tower_sound` tool also supports `status` and `stop`. With sound on, a new red alert or green completion produces a distinct chirp. A steady status count makes no sound. The lights still work on mute.
+
+The local HTTP interface also exposes these controls:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:7788/sound/on
+curl -fsS -X POST http://127.0.0.1:7788/tone/4000/80
+curl -fsS -X POST http://127.0.0.1:7788/tone/stop
+curl -fsS -X POST http://127.0.0.1:7788/sound/off
+curl -fsS http://127.0.0.1:7788/sound
+```
+
+The example requests 4000 Hz for 80 ms. The supported range is 400–5000 Hz for 10–1000 ms. Only one note can play at a time. The serial equivalents are `SOUND ON`, `TONE 4000 80`, `TONE STOP`, and `SOUND OFF`.
+
+The daemon keeps the selected mode until it restarts. On USB reconnect, it restores the mode but does not replay notes. A tone request while muted returns HTTP `409`. Without a serial connection, a write returns `503`. The daemon retains only the requested mode. `GET /sound` reports host intent and serial connection, not measured sound or device support.
+
+## Optional Zigbee bulb
+
+Pair one Zigbee color bulb directly with the tower. Run
+`curl -fsS http://127.0.0.1:7788/PAIR` to open the network for 3 minutes.
+Put the bulb in pairing mode during that interval. Use the reset instructions
+for your bulb model. Do not add other bulbs to the tower's network. The tower
+uses the first compatible reply. It finds the bulb again after a restart.
+
+| Session state or event | Bulb |
+| --- | --- |
+| No active work | Dim warm white |
+| Active work | Warm white. Brightness rises and falls over 4 seconds. |
+| Completion | 2 seconds green, then 1 second off. Repeats three times. |
+| Attention or error | 2 seconds red, then 1 second off. Repeats until the last alert clears. |
+
+Red alerts take priority over green alerts. The bulb returns to its base color
+when the last red alert clears. A completion can pulse green without an LCD
+count change. Reload the Hermes plugin to enable this for a chat you already have open.
+
+- `/WHITE` applies the current base color.
+- The USB serial command `RGBWHITE` saves pure RGB white as the base color.
+- The USB serial command `XY <x> <y>` saves a custom RGB base color.
+  Use Zigbee color coordinates. Use `/CT/<mired>` to select a white temperature again.
+- `/CT/<mired>` sets the white temperature. The default is 2700 K.
+  Below 2000 K, the bulb uses RGB to approximate candlelight.
+- `/LVL/<level>` sets the highest brightness during the white pulse.
+- `/ALERT/<hue>/<sat>/<ms>` sets the red alert color and the duration of a standalone `PULSE RED`.
+  Active attention and error alerts use the fixed 2-second on and 1-second off cycle.
+- `/SCAN` finds the bulb again without opening the network.
+
+To read power, brightness, and color, stop `agent-status-light.service` as
+shown under **Serial-only commands**. Send `BULB` in the serial monitor. Exit
+the monitor when the replies appear. Start the service again. An HTTP success
+confirms a USB write, not a reply from the bulb.

@@ -1,7 +1,9 @@
 name: agent-status-light
-version: 0.1.0
-description: Send Hermes session states to the local status display.
+version: 0.2.0
+description: Send Hermes status to the tower and control its optional piezo sounder.
 author: Jade Fung
+provides_tools:
+  - tower_sound
 provides_hooks:
   - on_session_open
   - pre_llm_call

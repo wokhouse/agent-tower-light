@@ -23,7 +23,7 @@ class HermesBoardTest(unittest.TestCase):
         self.board.sync(self.send)
         self.board.receive("a" * 32, [attention])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW T1 ATTN"])
+        self.assertEqual(self.lines, ["ROW T1 ATTN", "PULSE RED"])
 
     def test_source_expiry_drops_only_its_rows(self):
         self.board.receive("a" * 32, [row(1)])
@@ -40,7 +40,7 @@ class HermesBoardTest(unittest.TestCase):
         self.board.sync(lambda _: False)
         self.board.sync(self.send)
         self.board.sync(self.send, reset=True)
-        self.assertEqual(self.lines, ["ROW T1 DONE"] * 2)
+        self.assertEqual(self.lines, ["ROW T1 DONE", "PULSE GREEN", "ROW T1 DONE"])
 
     def test_idle_rows_do_not_use_slots_on_the_board(self):
         self.board.receive("a" * 32, [row(i, "IDLE") for i in range(8)])
@@ -48,7 +48,7 @@ class HermesBoardTest(unittest.TestCase):
         self.assertEqual(self.lines, [])
         self.board.receive("b" * 32, [row(8, "ATTN")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW T1 ATTN"])
+        self.assertEqual(self.lines, ["ROW T1 ATTN", "PULSE RED"])
 
     def test_new_attention_flashes_when_count_stays_the_same(self):
         self.board.receive("a" * 32, [row(1, "ATTN"), row(2)])
@@ -57,15 +57,16 @@ class HermesBoardTest(unittest.TestCase):
         self.board.receive("a" * 32, [row(1), row(2, "ATTN")])
         self.board.sync(self.send)
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ATTN T2"])
+        self.assertEqual(self.lines, ["PULSE RED"])
 
-    def test_same_counts_from_different_sessions_are_silent(self):
+    def test_new_completion_pulses_when_done_count_stays_the_same(self):
         self.board.receive("a" * 32, [row(1), row(2, "DONE")])
         self.board.sync(self.send)
         self.lines.clear()
         self.board.receive("a" * 32, [row(1, "DONE"), row(2)])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, [])
+        self.board.sync(self.send)
+        self.assertEqual(self.lines, ["PULSE GREEN"])
 
     def test_manual_rows_keep_their_slots_at_full_hermes_capacity(self):
         for index in range(4):
@@ -77,7 +78,8 @@ class HermesBoardTest(unittest.TestCase):
         self.board.receive("a" * 32, [row(i, "ERR") for i in range(8)])
         self.board.sync(self.send)
         self.assertEqual(self.board.sent, {"ERR": 8, "DONE": 0, "RUN": 4, "ATTN": 0})
-        self.assertEqual(len(self.lines), 8)
+        self.assertEqual(len(self.lines), 9)
+        self.assertEqual(self.lines[-1], "PULSE RED")
         self.lines.clear()
         self.board.receive("a" * 32, [])
         self.board.sync(self.send)
@@ -101,4 +103,4 @@ class HermesBoardTest(unittest.TestCase):
     def test_older_plugin_worker_prompt_reaches_the_board(self):
         self.board.receive("a" * 32, [row(2, "ATTN", "Subagent 0000002")])
         self.board.sync(self.send)
-        self.assertEqual(self.lines, ["ROW T1 ATTN"])
+        self.assertEqual(self.lines, ["ROW T1 ATTN", "PULSE RED"])

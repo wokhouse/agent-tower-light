@@ -15,8 +15,22 @@ DISPLAY_ROWS = 8
 DONE_SECONDS = 60
 INACTIVE_SECONDS = 900
 HEARTBEAT_SECONDS = 4
+VIEWED_PULSE_SECONDS = 5
 VIEWER_IDLE_LIMIT = 60  # Same freshness window as Hermes Desktop presence.
 LOG = logging.getLogger(__name__)
+
+SOUND_SCHEMA = {
+    "name": "tower_sound",
+    "description": "Control the piezo on the wired CH552G tower. Sound starts muted. Enable only on request. A tone does not change the lights.",
+    "parameters": {
+        "type": "object", "additionalProperties": False, "required": ["action"],
+        "properties": {
+            "action": {"type": "string", "enum": ["status", "enable", "mute", "tone", "stop"]},
+            "hz": {"type": "integer", "minimum": 400, "maximum": 5000, "description": "Requested pitch, for tone only."},
+            "ms": {"type": "integer", "minimum": 10, "maximum": 1000, "description": "Duration, for tone only."},
+        },
+    },
+}
 
 
 @dataclass
@@ -45,6 +59,7 @@ class StatusBridge:
         self.session_viewers = session_viewers
         self.source = uuid.uuid4().hex
         self.sessions: dict[str, Session] = {}
+        self.viewed_completion = None
         self.lock = threading.Lock()
         self.changed = threading.Event()
         self.stopped = threading.Event()
@@ -101,6 +116,8 @@ class StatusBridge:
                         session.resting = "ERR"
                     else:
                         session.resting = "DONE" if completed and not seen else "IDLE"
+                        if completed and seen and not session.delegated:
+                            self.viewed_completion = self.clock()
             elif event == "on_human_input_resolved":
                 if session is None or request_id not in session.prompts:
                     return
@@ -143,11 +160,42 @@ class StatusBridge:
             selected = sorted(visible, key=lambda item: (PRIORITY[item[1]], -item[0].updated))[:DISPLAY_ROWS]
             return [{"id": s.id, "state": state} for s, state in selected]
 
+    def tower_sound(self, args, **_):
+        action = args.get("action")
+        if action == "tone":
+            hz, ms = args.get("hz"), args.get("ms")
+            if (set(args) != {"action", "hz", "ms"} or type(hz) is not int or type(ms) is not int
+                    or not 400 <= hz <= 5000 or not 10 <= ms <= 1000):
+                return json.dumps({"error": "Use 400–5000 Hz and 10–1000 ms."})
+            path = f"/tone/{hz}/{ms}"
+        elif set(args) == {"action"} and action in ("status", "enable", "mute", "stop"):
+            path = {"status": "/sound", "enable": "/sound/on", "mute": "/sound/off", "stop": "/tone/stop"}[action]
+        else:
+            return json.dumps({"error": "Invalid tower sound action or arguments."})
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            conn.request("GET" if action == "status" else "POST", path)
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    reason = {409: "Sound is muted.", 503: "No serial write. Only mode changes survive reconnect."}
+                    return json.dumps({"error": reason.get(response.status, "Sound request failed."), "status": response.status})
+                if action == "status":
+                    return json.dumps(json.loads(response.read(512)))
+                return json.dumps({"sent": True})  # The board does not acknowledge playback.
+        except (ValueError, OSError, http.client.HTTPException):
+            return json.dumps({"error": "No valid response from the local tower daemon."})
+        finally:
+            conn.close()
+
     def _publish(self, rows):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.5)
         try:
-            conn.request("POST", "/hermes", json.dumps({"source": self.source, "rows": rows}),
-                         {"Content-Type": "application/json"})
+            payload = {"source": self.source, "rows": rows}
+            with self.lock:
+                stamp = self.viewed_completion
+            if stamp is not None and self.clock() - stamp <= VIEWED_PULSE_SECONDS:
+                payload["viewed_completion"] = stamp
+            conn.request("POST", "/hermes", json.dumps(payload), {"Content-Type": "application/json"})
             with conn.getresponse() as response:
                 return response.status == 204
         except (OSError, http.client.HTTPException):
@@ -181,5 +229,6 @@ def register(ctx):
                           session_viewers=getattr(ctx, "session_viewers", None))
     for event, callback in bridge.hooks().items():
         ctx.register_hook(event, callback)
+    ctx.register_tool(name="tower_sound", toolset="agent-status-light", schema=SOUND_SCHEMA, handler=bridge.tower_sound)
     ctx.on_unload(bridge.stop)
     bridge.start()
