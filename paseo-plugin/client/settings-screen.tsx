@@ -230,8 +230,14 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   );
 
   const status = statusQuery.data;
+  const syncSummary =
+    status?.syncSource === "client"
+      ? `Live sync · ${status.syncedHosts} host${status.syncedHosts === 1 ? "" : "s"}`
+      : status?.syncSource === "cli"
+        ? "Local CLI fallback"
+        : null;
   const connectionSummary = status?.connected
-    ? `Connected on ${status.port ?? "USB"}`
+    ? `Connected on ${status.port ?? "USB"}${syncSummary ? ` (${syncSummary})` : ""}`
     : (status?.lastError ?? "Disconnected");
 
   const bands = [
@@ -325,6 +331,15 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         value={values.chirpOnFinished}
         disabled={controlsDisabled || !values.soundEnabled}
         onToggle={() => updateSettings({ chirpOnFinished: !values.chirpOnFinished })}
+        colors={theme.colors}
+      />
+
+      <ToggleRow
+        label="Include Remote Hosts"
+        description="Mirror sessions running on remote Paseo gateway machines"
+        value={values.includeRemoteHosts}
+        disabled={controlsDisabled}
+        onToggle={() => updateSettings({ includeRemoteHosts: !values.includeRemoteHosts })}
         colors={theme.colors}
       />
 

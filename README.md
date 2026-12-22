@@ -59,7 +59,7 @@ npm install
 paseo plugin install "$(pwd)"
 ```
 
-The plugin mirrors live Paseo workspace states (`running`/`waiting` → blue, `attention` → green until marked `done`, `needs_input`/`failed` → red). It plays the finished and blocked chimes on transitions. Configure lights, chimes, brightness, background workspaces, and hardware tests under **Settings → Agent Tower Light**.
+The plugin mirrors live Paseo workspace states across local and remote gateway hosts (`running`/`waiting` → blue, `attention` → green until marked `done`, `needs_input`/`failed` → red). It adds a **Tower Light** status row to the Paseo sidebar footer and plays the finished and blocked chimes on transitions. Configure lights, chimes, brightness, remote hosts, background workspaces, and hardware tests under **Settings → Agent Tower Light**.
 
 Run checks for the plugin with:
 

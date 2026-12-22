@@ -1,9 +1,14 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHIRP_COOLDOWN_MS, DEFAULT_BRIGHTNESS } from "../shared/constants";
+import {
+  CHIRP_COOLDOWN_MS,
+  CLIENT_SYNC_TTL_MS,
+  DEFAULT_BRIGHTNESS,
+} from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
+  type SyncedWorkspaceInput,
   type TowerSettingsSchema,
   type TowerSettingsValues,
   type TowerStatus,
@@ -30,6 +35,11 @@ interface FakeHarness {
     action: TowerTestAction,
     apiEntries?: readonly unknown[],
   ) => Promise<{ ok: boolean; message: string }>;
+  readonly callSyncWorkspacesRpc: (
+    workspaces: readonly SyncedWorkspaceInput[],
+    hostCount: number,
+  ) => Promise<{ ok: boolean }>;
+  readonly cliFetchCount: () => number;
   readonly resolveInitialSettings: (values: TowerSettingsValues) => void;
   readonly closeCount: () => number;
 }
@@ -49,9 +59,16 @@ const createHarness = (
     connected: true,
     nowMs: INITIAL_TIME_MS,
     closeCalls: 0,
+    cliFetchCalls: 0,
     settingsListener: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
     resolveRead: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
     statusHandler: null as (() => TowerStatus) | null,
+    syncHandler: null as
+      | ((input: {
+          workspaces: readonly SyncedWorkspaceInput[];
+          hostCount: number;
+        }) => Promise<{ ok: boolean }>)
+      | null,
     testHandler: null as
       | ((input: { action: TowerTestAction }, ctx: { paseo: PaseoApi }) => Promise<{ ok: boolean; message: string }>)
       | null,
@@ -96,6 +113,12 @@ const createHarness = (
       if (contract.name === "tower.status") {
         mutable.statusHandler = handler as () => TowerStatus;
       }
+      if (contract.name === "tower.sync_workspaces") {
+        mutable.syncHandler = handler as (input: {
+          workspaces: readonly SyncedWorkspaceInput[];
+          hostCount: number;
+        }) => Promise<{ ok: boolean }>;
+      }
       if (contract.name === "tower.test") {
         mutable.testHandler = handler as (
           input: { action: TowerTestAction },
@@ -105,10 +128,13 @@ const createHarness = (
     },
   } as unknown as PluginServerContext;
 
-  const fetchWorkspaces = async (): Promise<ParseWorkspacesResult> => ({
-    ok: true,
-    workspaces: mutable.workspaces,
-  });
+  const fetchWorkspaces = async (): Promise<ParseWorkspacesResult> => {
+    mutable.cliFetchCalls += 1;
+    return {
+      ok: true,
+      workspaces: mutable.workspaces,
+    };
+  };
 
   return {
     server,
@@ -143,6 +169,13 @@ const createHarness = (
       } as unknown as PaseoApi;
       return mutable.testHandler({ action }, { paseo: fakePaseo });
     },
+    callSyncWorkspacesRpc: async (workspaces, hostCount) => {
+      if (!mutable.syncHandler) {
+        throw new Error("tower.syncWorkspaces handler not registered");
+      }
+      return mutable.syncHandler({ workspaces, hostCount });
+    },
+    cliFetchCount: () => mutable.cliFetchCalls,
     resolveInitialSettings: (values) => {
       mutable.resolveRead?.({ status: "ready", values, revision: "rev-1" });
     },
@@ -291,6 +324,53 @@ describe("startTowerController", () => {
     harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, includeBackground: true });
     await flushMicrotasks();
     expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS}\n`);
+
+    await dispose();
+  });
+
+  it("mirrors remote gateway workspaces via client sync, suppresses handoff chirps, and falls back to CLI after TTL", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "attention")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual([`S 0 ${DEFAULT_BRIGHTNESS} 0\n`]);
+    const fetchesBeforeClient = harness.cliFetchCount();
+
+    /* Initial handoff from CLI -> client carries host-prefixed IDs without a spurious chirp */
+    await harness.callSyncWorkspacesRpc(
+      [{ id: "local:w1", status: "attention", background: false }],
+      2,
+    );
+    expect(harness.sentLines).toEqual([`S 0 ${DEFAULT_BRIGHTNESS} 0\n`]);
+    expect(harness.getStatusRpc().syncSource).toBe("client");
+    expect(harness.getStatusRpc().syncedHosts).toBe(2);
+
+    /* Remote host workspace blocking immediately turns Red + plays blocked chirp */
+    harness.advanceClock(200);
+    await harness.callSyncWorkspacesRpc(
+      [
+        { id: "local:w1", status: "attention", background: false },
+        { id: "remote-gpu:w9", status: "needs_input", background: false },
+      ],
+      2,
+    );
+    expect(harness.sentLines).toEqual([
+      `S 0 ${DEFAULT_BRIGHTNESS} 0\n`,
+      `S ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS} 0\n`,
+      "C B\n",
+    ]);
+
+    /* While client sync is fresh, poll timer skips redundant CLI fetches */
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.cliFetchCount()).toBe(fetchesBeforeClient);
+
+    /* Once client sync expires, server falls back cleanly to local CLI without spurious chirp */
+    harness.advanceClock(CLIENT_SYNC_TTL_MS + POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.cliFetchCount()).toBeGreaterThan(fetchesBeforeClient);
+    expect(harness.getStatusRpc().syncSource).toBe("cli");
+    expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} 0\n`);
 
     await dispose();
   });

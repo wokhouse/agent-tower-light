@@ -6,6 +6,7 @@ import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/
 import { execCommand } from "@getpaseo/plugin/server";
 import {
   CHIRP_COOLDOWN_MS,
+  CLIENT_SYNC_TTL_MS,
   CLI_TIMEOUT_MS,
   COLD_WAKE_RESEND_MS,
   HOMEBREW_PASEO_BIN_PATH,
@@ -18,7 +19,9 @@ import {
   DEFAULT_TOWER_SETTINGS,
   towerSettings,
   towerStatusRpc,
+  towerSyncWorkspacesRpc,
   towerTestRpc,
+  type SyncSource,
   type TowerLights,
   type TowerSettingsSchema,
   type TowerSettingsValues,
@@ -40,6 +43,8 @@ import {
 } from "./state";
 import { createTowerTransport, type TowerTransport } from "./usb";
 
+const LOCAL_HOST_COUNT = 1;
+
 export interface TowerControllerDeps {
   readonly transport?: TowerTransport;
   readonly fetchWorkspaces?: () => Promise<ParseWorkspacesResult>;
@@ -47,6 +52,7 @@ export interface TowerControllerDeps {
   readonly pollIntervalMs?: number;
   readonly testHoldMs?: number;
   readonly coldWakeResendMs?: number;
+  readonly clientSyncTtlMs?: number;
 }
 
 interface ControllerState {
@@ -57,6 +63,10 @@ interface ControllerState {
   lastSentBrightness: number | null;
   lastChirpAt: number;
   testHoldUntil: number;
+  lastClientSyncAt: number | null;
+  lastClientWorkspaces: readonly NormalizedWorkspace[] | null;
+  activeSource: SyncSource;
+  syncedHosts: number;
   lastLoggedError: string | null;
   refreshInFlight: boolean;
   disposed: boolean;
@@ -73,8 +83,14 @@ const resolvePaseoBinary = (): string => {
   return candidates.find((candidate) => existsSync(candidate)) ?? "paseo";
 };
 
-const fetchWorkspacesFromCli = async (paseoBin: string): Promise<ParseWorkspacesResult> => {
-  const result = await execCommand(paseoBin, ["workspace", "ls", "--json"], {
+const fetchWorkspacesFromCli = async (
+  paseoBin: string,
+  includeBackground: boolean,
+): Promise<ParseWorkspacesResult> => {
+  const args = includeBackground
+    ? ["workspace", "ls", "--background", "--json"]
+    : ["workspace", "ls", "--json"];
+  const result = await execCommand(paseoBin, args, {
     timeout: CLI_TIMEOUT_MS,
   }).then(
     (res) => ({ ok: true as const, stdout: res.stdout }),
@@ -119,11 +135,14 @@ export const startTowerController = (
 ): (() => Promise<void>) => {
   const paseoBin = resolvePaseoBinary();
   const transport = deps.transport ?? createTowerTransport();
-  const fetchWorkspaces = deps.fetchWorkspaces ?? (() => fetchWorkspacesFromCli(paseoBin));
+  const fetchWorkspaces =
+    deps.fetchWorkspaces ??
+    (() => fetchWorkspacesFromCli(paseoBin, state.settings.includeBackground));
   const now = deps.now ?? (() => Date.now());
   const pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS;
   const testHoldMs = deps.testHoldMs ?? TEST_HOLD_MS;
   const coldWakeResendMs = deps.coldWakeResendMs ?? COLD_WAKE_RESEND_MS;
+  const clientSyncTtlMs = deps.clientSyncTtlMs ?? CLIENT_SYNC_TTL_MS;
 
   console.log(`[agent-tower-light] Starting controller (paseo=${paseoBin})`);
 
@@ -135,11 +154,18 @@ export const startTowerController = (
     lastSentBrightness: null,
     lastChirpAt: 0,
     testHoldUntil: 0,
+    lastClientSyncAt: null,
+    lastClientWorkspaces: null,
+    activeSource: "none",
+    syncedHosts: 0,
     lastLoggedError: null,
     refreshInFlight: false,
     disposed: false,
     pollTimer: null,
   };
+
+  const isClientSyncFresh = (): boolean =>
+    state.lastClientSyncAt !== null && now() - state.lastClientSyncAt < clientSyncTtlMs;
 
   const applySettingsState = (
     settingsState: PluginSettingsState<typeof TowerSettingsSchema>,
@@ -224,6 +250,13 @@ export const startTowerController = (
     if (state.disposed || !state.settingsLoaded || state.refreshInFlight) {
       return;
     }
+    if (isClientSyncFresh()) {
+      if (forceWrite && state.lastClientWorkspaces !== null) {
+        await applyWorkspaces(state.lastClientWorkspaces, true, suppressChirp);
+      }
+      return;
+    }
+
     state.refreshInFlight = true;
     const outcome = await fetchWorkspaces();
     if (!outcome.ok) {
@@ -235,9 +268,14 @@ export const startTowerController = (
       return;
     }
     state.lastLoggedError = null;
-    await applyWorkspaces(outcome.workspaces, forceWrite, suppressChirp).finally(() => {
-      state.refreshInFlight = false;
-    });
+    const sourceChanged = state.activeSource !== "cli";
+    state.activeSource = "cli";
+    state.syncedHosts = LOCAL_HOST_COUNT;
+    await applyWorkspaces(outcome.workspaces, forceWrite, suppressChirp || sourceChanged).finally(
+      () => {
+        state.refreshInFlight = false;
+      },
+    );
   };
 
   const triggerBackgroundRefresh = (): Promise<void> => {
@@ -305,7 +343,30 @@ export const startTowerController = (
       lastError: hardware.lastError,
       lights: state.previousSnapshot?.lights ?? EMPTY_LIGHTS,
       counts: state.previousSnapshot?.counts ?? EMPTY_COUNTS,
+      syncSource: state.activeSource,
+      syncedHosts: state.syncedHosts,
     };
+  });
+
+  server.handle(towerSyncWorkspacesRpc, async (input) => {
+    const normalized: readonly NormalizedWorkspace[] = input.workspaces.map((entry) => ({
+      id: entry.id,
+      status: entry.status,
+      background: entry.background,
+      archived: false,
+    }));
+    const sourceChanged = state.activeSource !== "client";
+    state.lastClientSyncAt = now();
+    state.lastClientWorkspaces = normalized;
+    state.activeSource = "client";
+    state.syncedHosts = input.hostCount;
+    if (sourceChanged) {
+      console.log(`[agent-tower-light] Client sync active (hosts=${input.hostCount})`);
+    }
+    if (state.settingsLoaded) {
+      await applyWorkspaces(normalized, false, sourceChanged);
+    }
+    return { ok: true };
   });
 
   const runTestAction = async (
@@ -315,11 +376,15 @@ export const startTowerController = (
     const brightness = state.settings.brightness;
     if (action === "sync") {
       state.testHoldUntil = 0;
-      const apiWorkspaces = await fetchWorkspacesFromApi(paseo);
-      if (apiWorkspaces !== null) {
-        await applyWorkspaces(apiWorkspaces, true, true);
+      if (isClientSyncFresh() && state.lastClientWorkspaces !== null) {
+        await applyWorkspaces(state.lastClientWorkspaces, true, true);
       } else {
-        await refreshFromSource(true, true);
+        const apiWorkspaces = await fetchWorkspacesFromApi(paseo);
+        if (apiWorkspaces !== null) {
+          await applyWorkspaces(apiWorkspaces, true, true);
+        } else {
+          await refreshFromSource(true, true);
+        }
       }
       const connected = transport.getStatus().connected;
       return {

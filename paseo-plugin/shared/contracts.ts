@@ -19,6 +19,7 @@ export const TowerSettingsSchema = z.object({
     .max(BRIGHTNESS_RANGE.max)
     .default(DEFAULT_BRIGHTNESS),
   includeBackground: z.boolean().default(false),
+  includeRemoteHosts: z.boolean().default(true),
 });
 
 export type TowerSettingsValues = z.infer<typeof TowerSettingsSchema>;
@@ -48,12 +49,18 @@ export const TowerCountsSchema = z.object({
 
 export type TowerCounts = z.infer<typeof TowerCountsSchema>;
 
+export const SyncSourceSchema = z.enum(["client", "cli", "none"]);
+
+export type SyncSource = z.infer<typeof SyncSourceSchema>;
+
 export const TowerStatusSchema = z.object({
   connected: z.boolean(),
   port: z.string().nullable(),
   lastError: z.string().nullable(),
   lights: TowerLightsSchema,
   counts: TowerCountsSchema,
+  syncSource: SyncSourceSchema,
+  syncedHosts: z.number().int().nonnegative(),
 });
 
 export type TowerStatus = z.infer<typeof TowerStatusSchema>;
@@ -70,6 +77,14 @@ export const TowerTestActionSchema = z.enum([
 
 export type TowerTestAction = z.infer<typeof TowerTestActionSchema>;
 
+export const SyncedWorkspaceInputSchema = z.object({
+  id: z.string().min(1),
+  status: z.string().min(1),
+  background: z.boolean().default(false),
+});
+
+export type SyncedWorkspaceInput = z.infer<typeof SyncedWorkspaceInputSchema>;
+
 export const towerStatusRpc = defineRpc({
   name: "tower.status",
   input: z.object({}),
@@ -84,5 +99,16 @@ export const towerTestRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     message: z.string(),
+  }),
+});
+
+export const towerSyncWorkspacesRpc = defineRpc({
+  name: "tower.sync_workspaces",
+  input: z.object({
+    workspaces: z.array(SyncedWorkspaceInputSchema),
+    hostCount: z.number().int().positive(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
   }),
 });
