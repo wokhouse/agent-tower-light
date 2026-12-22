@@ -171,13 +171,10 @@ export function TowerSidebarBridge({ host, openPopover }: PluginSidebarItemProps
     { key: "working", active: lights?.working ?? false, color: BAND_COLORS.working },
   ] as const;
 
-  const label =
-    payload.hostCount > 1 ? `Tower Light (${payload.hostCount})` : "Tower Light";
-
   return (
     <SidebarRow
       icon="Lightbulb"
-      label={label}
+      label="Tower Light"
       onPress={() => openPopover(TowerStatusPopover)}
       trailing={
         <View style={{ flexDirection: "row", alignItems: "center", gap: BRIDGE_UI.dotGap }}>
