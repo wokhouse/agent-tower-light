@@ -23,6 +23,7 @@ export const CHIRP_COOLDOWN_MS = 1200;
 export const COLD_WAKE_RESEND_MS = 30;
 export const CLIENT_SYNC_TTL_MS = 15000;
 export const CLIENT_HEARTBEAT_MS = 5000;
+export const KEEPALIVE_INTERVAL_MS = 3000;
 export const TEST_HOLD_MS = 5000;
 export const CLOSE_WRITE_TIMEOUT_MS = 300;
 export const STATUS_REFETCH_INTERVAL_MS = 2000;

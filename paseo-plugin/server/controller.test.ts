@@ -189,6 +189,7 @@ const createHarness = (
           pollIntervalMs: POLL_MS,
           testHoldMs: TEST_HOLD_MS,
           coldWakeResendMs: 0,
+          keepaliveIntervalMs: 0,
         }),
     }))(),
   } as FakeHarness & { readonly _start: (s: PluginServerContext) => () => Promise<void> };
@@ -371,6 +372,27 @@ describe("startTowerController", () => {
     expect(harness.cliFetchCount()).toBeGreaterThan(fetchesBeforeClient);
     expect(harness.getStatusRpc().syncSource).toBe("cli");
     expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} 0\n`);
+
+    await dispose();
+  });
+
+  it("sends periodic keepalive frames while connected so firmware stays out of lamp mode", async () => {
+    vi.useFakeTimers();
+    const harness = createHarness([ws("w1", "running")]);
+    const dispose = startTowerController(harness.server, {
+      transport: harness.transport,
+      fetchWorkspaces: async () => ({ ok: true, workspaces: [ws("w1", "running")] }),
+      pollIntervalMs: POLL_MS,
+      testHoldMs: TEST_HOLD_MS,
+      coldWakeResendMs: 0,
+      keepaliveIntervalMs: 500,
+    });
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(1100);
+    const keepalives = harness.sentLines.filter((line) => line === "K\n");
+    expect(keepalives.length).toBe(2);
 
     await dispose();
   });

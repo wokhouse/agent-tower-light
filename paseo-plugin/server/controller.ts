@@ -10,6 +10,7 @@ import {
   CLI_TIMEOUT_MS,
   COLD_WAKE_RESEND_MS,
   HOMEBREW_PASEO_BIN_PATH,
+  KEEPALIVE_INTERVAL_MS,
   PASEO_APP_BIN_PATH,
   POLL_INTERVAL_MS,
   TEST_HOLD_MS,
@@ -53,6 +54,7 @@ export interface TowerControllerDeps {
   readonly testHoldMs?: number;
   readonly coldWakeResendMs?: number;
   readonly clientSyncTtlMs?: number;
+  readonly keepaliveIntervalMs?: number;
 }
 
 interface ControllerState {
@@ -71,6 +73,7 @@ interface ControllerState {
   refreshInFlight: boolean;
   disposed: boolean;
   pollTimer: ReturnType<typeof setInterval> | null;
+  keepaliveTimer: ReturnType<typeof setInterval> | null;
 }
 
 const resolvePaseoBinary = (): string => {
@@ -143,6 +146,7 @@ export const startTowerController = (
   const testHoldMs = deps.testHoldMs ?? TEST_HOLD_MS;
   const coldWakeResendMs = deps.coldWakeResendMs ?? COLD_WAKE_RESEND_MS;
   const clientSyncTtlMs = deps.clientSyncTtlMs ?? CLIENT_SYNC_TTL_MS;
+  const keepaliveIntervalMs = deps.keepaliveIntervalMs ?? KEEPALIVE_INTERVAL_MS;
 
   console.log(`[agent-tower-light] Starting controller (paseo=${paseoBin})`);
 
@@ -162,6 +166,7 @@ export const startTowerController = (
     refreshInFlight: false,
     disposed: false,
     pollTimer: null,
+    keepaliveTimer: null,
   };
 
   const isClientSyncFresh = (): boolean =>
@@ -259,6 +264,13 @@ export const startTowerController = (
 
     state.refreshInFlight = true;
     const outcome = await fetchWorkspaces();
+    if (state.disposed || isClientSyncFresh()) {
+      state.refreshInFlight = false;
+      if (forceWrite && !state.disposed && state.lastClientWorkspaces !== null) {
+        await applyWorkspaces(state.lastClientWorkspaces, true, suppressChirp);
+      }
+      return;
+    }
     if (!outcome.ok) {
       state.refreshInFlight = false;
       if (state.lastLoggedError !== outcome.error) {
@@ -290,6 +302,23 @@ export const startTowerController = (
     state.pollTimer = setInterval(() => {
       void refreshFromSource(false);
     }, pollIntervalMs);
+    if (keepaliveIntervalMs > 0) {
+      state.keepaliveTimer = setInterval(() => {
+        if (state.disposed) {
+          return;
+        }
+        void transport.checkConnection().then((connected) => {
+          if (state.disposed) {
+            return;
+          }
+          if (connected) {
+            void transport.sendLine("K\n");
+          } else {
+            void refreshFromSource(true, true);
+          }
+        });
+      }, keepaliveIntervalMs);
+    }
   };
 
   const settingsHandle = server.registerSettings(towerSettings);
@@ -437,6 +466,10 @@ export const startTowerController = (
     if (state.pollTimer !== null) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
+    }
+    if (state.keepaliveTimer !== null) {
+      clearInterval(state.keepaliveTimer);
+      state.keepaliveTimer = null;
     }
     await Promise.all([
       Promise.resolve(unsubscribeSettings()),

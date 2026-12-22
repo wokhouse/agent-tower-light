@@ -15,21 +15,37 @@ import {
 
 const USB_DEVICE_SPLIT_PATTERN = /(?=\+-o [^\n]+<class (?:AppleUSBACMData|IOUSBHostDevice))/;
 const CALLOUT_DEVICE_PATTERN = /"IOCalloutDevice"\s*=\s*"([^"]+)"/;
+const REGISTRY_ID_PATTERN = /<class (?:AppleUSBACMData|IOUSBHostDevice),\s*id\s+(0x[0-9a-fA-F]+)/;
 const VENDOR_PATTERN = new RegExp(`"idVendor"\\s*=\\s*${TOWER_USB_VENDOR_ID}\\b`);
 const PRODUCT_PATTERN = new RegExp(`"idProduct"\\s*=\\s*${TOWER_USB_PRODUCT_ID}\\b`);
 
-export const parseTowerPortFromIoreg = (output: string): string | null => {
+export interface DiscoveredTowerDevice {
+  readonly port: string;
+  readonly registryId: string | null;
+}
+
+export const parseTowerDeviceFromIoreg = (output: string): DiscoveredTowerDevice | null => {
   const matchingBlock = output
     .split(USB_DEVICE_SPLIT_PATTERN)
     .find((block) => VENDOR_PATTERN.test(block) && PRODUCT_PATTERN.test(block));
   if (!matchingBlock) {
     return null;
   }
-  const match = matchingBlock.match(CALLOUT_DEVICE_PATTERN);
-  return match?.[1] ?? null;
+  const portMatch = matchingBlock.match(CALLOUT_DEVICE_PATTERN);
+  if (!portMatch?.[1]) {
+    return null;
+  }
+  const idMatch = matchingBlock.match(REGISTRY_ID_PATTERN);
+  return {
+    port: portMatch[1],
+    registryId: idMatch?.[1] ?? null,
+  };
 };
 
-export const discoverTowerPort = async (): Promise<string | null> => {
+export const parseTowerPortFromIoreg = (output: string): string | null =>
+  parseTowerDeviceFromIoreg(output)?.port ?? null;
+
+export const discoverTowerDevice = async (): Promise<DiscoveredTowerDevice | null> => {
   const result = await execCommand(IOREG_PATH, ["-r", "-c", "AppleUSBACMData", "-l"], {
     timeout: IOREG_TIMEOUT_MS,
     maxBuffer: IOREG_MAX_BUFFER_BYTES,
@@ -40,8 +56,11 @@ export const discoverTowerPort = async (): Promise<string | null> => {
   if (!result.ok) {
     return null;
   }
-  return parseTowerPortFromIoreg(result.stdout);
+  return parseTowerDeviceFromIoreg(result.stdout);
 };
+
+export const discoverTowerPort = async (): Promise<string | null> =>
+  (await discoverTowerDevice())?.port ?? null;
 
 export interface TowerTransport {
   readonly checkConnection: () => Promise<boolean>;
@@ -59,6 +78,7 @@ interface TransportState {
   port: string | null;
   openedIno: number | null;
   openedRdev: number | null;
+  openedRegistryId: string | null;
   lastError: string | null;
   closed: boolean;
   writeChain: Promise<boolean>;
@@ -85,6 +105,7 @@ export const createTowerTransport = (): TowerTransport => {
     port: null,
     openedIno: null,
     openedRdev: null,
+    openedRegistryId: null,
     lastError: null,
     closed: false,
     writeChain: Promise.resolve(true),
@@ -102,6 +123,7 @@ export const createTowerTransport = (): TowerTransport => {
     state.handle = null;
     state.openedIno = null;
     state.openedRdev = null;
+    state.openedRegistryId = null;
     if (current) {
       await current.close().catch(() => undefined);
     }
@@ -111,16 +133,23 @@ export const createTowerTransport = (): TowerTransport => {
     if (state.handle === null || state.port === null) {
       return false;
     }
-    const pathStat = await stat(state.port).then(
-      (info) => ({ ok: true as const, info }),
-      () => ({ ok: false as const }),
-    );
-    const sameDevice =
+    const [pathStat, liveDevice] = await Promise.all([
+      stat(state.port).then(
+        (info) => ({ ok: true as const, info }),
+        () => ({ ok: false as const }),
+      ),
+      discoverTowerDevice(),
+    ]);
+    const sameNode =
       pathStat.ok &&
       (state.openedIno === null || pathStat.info.ino === state.openedIno) &&
       (state.openedRdev === null || pathStat.info.rdev === state.openedRdev);
-    if (!sameDevice) {
-      console.log(`[agent-tower-light] Device ${state.port} detached; dropping stale handle`);
+    const sameAttachment =
+      liveDevice !== null &&
+      liveDevice.port === state.port &&
+      (state.openedRegistryId === null || liveDevice.registryId === state.openedRegistryId);
+    if (!sameNode || !sameAttachment) {
+      console.log(`[agent-tower-light] Device ${state.port} detached/reattached; dropping stale handle`);
       await dropHandle();
       state.port = null;
       state.lastError = "Tower USB device disconnected";
@@ -141,12 +170,13 @@ export const createTowerTransport = (): TowerTransport => {
     }
 
     const t0 = Date.now();
-    const discoveredPort = await discoverTowerPort();
-    if (discoveredPort === null) {
+    const discovered = await discoverTowerDevice();
+    if (discovered === null) {
       state.port = null;
       logErrorOnce("Tower USB device not detected");
       return false;
     }
+    const discoveredPort = discovered.port;
     const tDiscover = Date.now() - t0;
 
     const opened = await open(
@@ -185,6 +215,7 @@ export const createTowerTransport = (): TowerTransport => {
     state.port = discoveredPort;
     state.openedIno = fdStat?.ino ?? null;
     state.openedRdev = fdStat?.rdev ?? null;
+    state.openedRegistryId = discovered.registryId;
     state.lastError = null;
     /* Prime USB CDC EP2 OUT toggle on macOS AppleUSBACM reopen with a no-op newline. */
     await opened.handle.write(Buffer.from("\n", "ascii")).catch(() => undefined);
@@ -236,7 +267,7 @@ export const createTowerTransport = (): TowerTransport => {
     const current = state.handle;
     if (current !== null) {
       await withTimeout(
-        current.write(Buffer.from("O\n", "ascii")).then(() => true),
+        current.write(Buffer.from("L\n", "ascii")).then(() => true),
         CLOSE_WRITE_TIMEOUT_MS,
         false,
       );

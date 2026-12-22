@@ -27,7 +27,7 @@ from pathlib import Path
 BOOTLOADER_LIMIT = 0x3800
 CLOCK_16MHZ_OPCODES = bytes([0x43, 0xB9, 0x05])
 PRODUCT_UTF16 = "Agent Tower Light".encode("utf-16le")
-PING_REPLY = b"OK P v3"
+PING_REPLY = b"OK P v4"
 
 lines = [
     ln.strip()

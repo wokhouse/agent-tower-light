@@ -10,7 +10,7 @@ import {
   summarizeWorkspaces,
   type NormalizedWorkspace,
 } from "./state";
-import { parseTowerPortFromIoreg } from "./usb";
+import { parseTowerDeviceFromIoreg, parseTowerPortFromIoreg } from "./usb";
 
 const ws = (
   id: string,
@@ -177,6 +177,10 @@ describe("command formatting and USB discovery", () => {
       '      "IOCalloutDevice" = "/dev/cu.usbmodem1101"',
     ].join("\n");
     expect(parseTowerPortFromIoreg(acmSample)).toBe("/dev/cu.usbmodem1101");
+    expect(parseTowerDeviceFromIoreg(acmSample)).toEqual({
+      port: "/dev/cu.usbmodem1101",
+      registryId: "0x10",
+    });
 
     const hostSample = [
       "+-o Other@01000000  <class IOUSBHostDevice, id 0x1>",

@@ -13,7 +13,7 @@ The tower has three independent LED bands and a piezo sounder:
 - **Red (top)**: an agent needs input or failed.
 - **Piezo chimes**: plays a warm 4-note rising arpeggio (`C6 → E6 → G6 → C7`) on finished and an inquisitive 4-note motif (`E6 → G6 → F#6 → A6`) on blocked.
 
-On every power-on, the tower runs a 1.1-second self-test across Blue, Green, Red, and all three pixels with a chime. It then turns off until a host connects.
+On every power-on, the tower runs a 0.6-second self-test across Blue, Green, Red, and all three pixels with a chime. It then enters **lamp mode** (soft white on all three dedicated white LEDs) until a host connects. If the host disconnects or goes silent for 8 seconds, the tower returns to lamp mode. That way it also doubles as a desk lamp on any USB power source.
 
 ## Build and flash firmware
 
@@ -35,12 +35,14 @@ Once flashed, you can enter the WCH bootloader without holding `S1` by sending `
 
 ## Serial protocol
 
-The board enumerates as USB CDC ACM (`VID 0xFFFF`, `PID 0x0126`, product `Agent Tower Light`). Send newline-terminated ASCII commands at 115200 baud:
+The board enumerates as USB CDC ACM (`VID 0xFFFF`, `PID 0x0126`, product `Agent Tower Light`). Send newline-delimited ASCII commands at 115200 baud:
 
 ```text
-P                  Reply with OK P v3 <enum> <mis> <fg>
+P                  Reply with OK P v4 <enum> <mis> <fg> <host>
 S <r> <g> <b>      Set red (top), green (middle), blue (bottom) levels 0-63
 O                  Turn off all pixels and stop audio
+L [level]          Enter soft white lamp mode (level 1-63, default 24)
+K                  Silent host keepalive (resets the 8 s lamp-mode timeout)
 C F                Play the finished chime
 C B                Play the blocked chime
 T <hz> <ms>        Play a square wave (400-5000 Hz, 10-1000 ms)

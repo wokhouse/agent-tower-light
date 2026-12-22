@@ -12,9 +12,13 @@ SBIT(EN_N, 0x90, 4);
 /* Hardware limits & frame layout (SKC6812RGBW GRBW x 3 pixels = 12 bytes) */
 #define FRAME_BYTES            12
 #define PIX_D1_BLUE            2
+#define PIX_D1_WHITE           3
 #define PIX_D2_GREEN           4
+#define PIX_D2_WHITE           7
 #define PIX_D3_RED             9
+#define PIX_D3_WHITE           11
 #define MAX_CHANNEL_LEVEL      63
+#define LAMP_WHITE_LEVEL       24
 
 /* Piezo bounds & chirp definitions (Murata PKLCS1212E4001-R1, 4 kHz peak) */
 #define TONE_MIN_HZ            400u
@@ -42,16 +46,17 @@ SBIT(EN_N, 0x90, 4);
 #define CHIRP_FINISHED_GAP_MS  8u
 #define CHIRP_FINISHED_TAIL_MS 230u
 
-/* Timing constants (Timer0 runs at F_CPU/4 = 4 MHz -> 4000 ticks/ms) */
-#define T0_TICKS_PER_MS        4000u
+/* Timing constants (Timer0/Timer1 run at F_CPU/4 = 4 MHz -> 4000 ticks/ms) */
+#define TICKS_PER_MS           4000u
 #define USB_DETACH_MS          60u
-#define BOOT_SETTLE_MS         250u
+#define BOOT_SETTLE_MS         120u
 #define BOOTLOADER_DETACH_MS   40u
 #define VPIX_SETTLE_MS         25u
 #define LATCH_DELAY_MS         1u
+#define HOST_TIMEOUT_MS        8000u
 #define BOOT_SWEEP_LEVEL       36
-#define BOOT_SWEEP_STEP_MS     280u
-#define BOOT_SWEEP_ALL_MS      260u
+#define BOOT_SWEEP_STEP_MS     130u
+#define BOOT_SWEEP_ALL_MS      120u
 #define BOOT_SWEEP_HZ1         2200u
 #define BOOT_SWEEP_MS1         50u
 #define BOOT_SWEEP_GAP_MS      30u
@@ -70,6 +75,11 @@ static __xdata char line_buf[LINE_BUF_SIZE];
 static uint8_t line_len = 0;
 static uint8_t line_discard = 0;
 static uint8_t powered = 0;
+static uint8_t in_boot_sweep = 0;
+static uint8_t host_connected = 0;
+static uint8_t lamp_pending = 0;
+static uint8_t resume_restore = 0;
+static uint16_t host_idle_ms = 0;
 
 static void init_pins(void) {
   DIN = 0;
@@ -90,12 +100,20 @@ unsigned char __sdcc_external_startup(void) {
   return 0;
 }
 
+static void start_t1_1ms(void) {
+  TR1 = 0;
+  TF1 = 0;
+  TH1 = (uint8_t)((65536u - TICKS_PER_MS) >> 8);
+  TL1 = (uint8_t)(65536u - TICKS_PER_MS);
+  TR1 = 1;
+}
+
 static void delay_ms_raw(uint16_t ms) {
   while (ms--) {
     TR0 = 0;
     TF0 = 0;
-    TH0 = (uint8_t)((65536u - T0_TICKS_PER_MS) >> 8);
-    TL0 = (uint8_t)(65536u - T0_TICKS_PER_MS);
+    TH0 = (uint8_t)((65536u - TICKS_PER_MS) >> 8);
+    TL0 = (uint8_t)(65536u - TICKS_PER_MS);
     TR0 = 1;
     while (!TF0);
     TR0 = 0;
@@ -107,8 +125,8 @@ static void delay_ms_usb(uint16_t ms) {
   while (ms--) {
     TR0 = 0;
     TF0 = 0;
-    TH0 = (uint8_t)((65536u - T0_TICKS_PER_MS) >> 8);
-    TL0 = (uint8_t)(65536u - T0_TICKS_PER_MS);
+    TH0 = (uint8_t)((65536u - TICKS_PER_MS) >> 8);
+    TL0 = (uint8_t)(65536u - TICKS_PER_MS);
     TR0 = 1;
     while (!TF0) {
       USB_interrupt();
@@ -190,6 +208,26 @@ static void show_frame(void) {
   delay_ms_usb(LATCH_DELAY_MS);
 }
 
+static void show_lamp(uint8_t level) {
+  if (level > MAX_CHANNEL_LEVEL) level = MAX_CHANNEL_LEVEL;
+  if (level == 0) {
+    pixels_off();
+    return;
+  }
+  memset(frame, 0, sizeof(frame));
+  frame[PIX_D1_WHITE] = level;
+  frame[PIX_D2_WHITE] = level;
+  frame[PIX_D3_WHITE] = level;
+  show_frame();
+}
+
+static void mark_host_active(void) {
+  host_connected = 1;
+  host_idle_ms = 0;
+  lamp_pending = 0;
+  resume_restore = 0;
+}
+
 static void beep(uint16_t hz, uint16_t ms) {
   uint8_t div;
   if (hz < TONE_MIN_HZ || hz > TONE_MAX_HZ || ms < TONE_MIN_MS || ms > TONE_MAX_MS) return;
@@ -225,21 +263,35 @@ static void play_chirp(uint8_t blocked) {
 }
 
 void session_end(void) {
-  sound_stop();
-  rail_off();
-  memset(frame, 0, sizeof(frame));
   line_len = 0;
   line_discard = 0;
   CDC_reset_buffers();
+  /* Never abort the power-on self-test when macOS enumerates during boot_sweep(). */
+  if (in_boot_sweep) {
+    return;
+  }
+  sound_stop();
+  host_connected = 0;
+  host_idle_ms = 0;
+  lamp_pending = 1;
 }
 
 void sound_boundary(void) {
-  sound_stop();
+  if (!in_boot_sweep && USB_ENUM_OK) {
+    sound_stop();
+  }
 }
 
 void tower_suspend(void) {
+  /* Only power down LEDs when an enumerated host actually suspends the bus.
+   * On dumb USB chargers or pre-enumeration cold plug-ins (USB_ENUM_OK == 0),
+   * stay lit so the boot sweep and standalone lamp mode always work. */
+  if (!USB_ENUM_OK || in_boot_sweep) {
+    return;
+  }
   sound_stop();
   rail_off();
+  resume_restore = 1;
 }
 
 static void put_hex(uint8_t v) {
@@ -284,25 +336,54 @@ static void handle_line(void) {
 
   /* Only P writes to EP2 IN so write-only hosts never stall CDC IN. */
   if (!strcmp(line_buf, "P")) {
-    CDC_print("OK P v3 ");
+    CDC_print("OK P v4 ");
     put_hex(USB_ENUM_OK ? 1 : 0);
     CDC_write(' ');
     put_hex(USB_MIS_ST);
     CDC_write(' ');
     put_hex(USB_INT_FG);
+    CDC_write(' ');
+    put_hex(host_connected);
     CDC_println("");
     return;
   }
+  if (!strcmp(line_buf, "K")) {
+    mark_host_active();
+    return;
+  }
+  if (!strcmp(line_buf, "L")) {
+    sound_stop();
+    host_connected = 0;
+    host_idle_ms = 0;
+    lamp_pending = 0;
+    resume_restore = 0;
+    show_lamp(LAMP_WHITE_LEVEL);
+    return;
+  }
+  if (line_buf[0] == 'L' && line_buf[1] == ' ') {
+    pos = 2;
+    if (!parse_u16(&pos, &a) || line_buf[pos] != 0) return;
+    sound_stop();
+    host_connected = 0;
+    host_idle_ms = 0;
+    lamp_pending = 0;
+    resume_restore = 0;
+    show_lamp(a > MAX_CHANNEL_LEVEL ? MAX_CHANNEL_LEVEL : (uint8_t)a);
+    return;
+  }
   if (!strcmp(line_buf, "O")) {
+    mark_host_active();
     sound_stop();
     pixels_off();
     return;
   }
   if (!strcmp(line_buf, "C B")) {
+    mark_host_active();
     play_chirp(1);
     return;
   }
   if (!strcmp(line_buf, "C F")) {
+    mark_host_active();
     play_chirp(0);
     return;
   }
@@ -315,6 +396,7 @@ static void handle_line(void) {
     if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
     if (!parse_u16(&pos, &b) || line_buf[pos++] != ' ') return;
     if (!parse_u16(&pos, &c) || line_buf[pos] != 0)     return;
+    mark_host_active();
     if (a > MAX_CHANNEL_LEVEL) a = MAX_CHANNEL_LEVEL;
     if (b > MAX_CHANNEL_LEVEL) b = MAX_CHANNEL_LEVEL;
     if (c > MAX_CHANNEL_LEVEL) c = MAX_CHANNEL_LEVEL;
@@ -329,6 +411,7 @@ static void handle_line(void) {
     pos = 2;
     if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
     if (!parse_u16(&pos, &b) || line_buf[pos] != 0)     return;
+    mark_host_active();
     beep(a, b);
     return;
   }
@@ -353,6 +436,7 @@ static void feed_char(char c) {
 }
 
 static void boot_sweep(void) {
+  in_boot_sweep = 1;
   delay_ms_usb(BOOT_SETTLE_MS);
 
   memset(frame, 0, sizeof(frame));
@@ -380,7 +464,9 @@ static void boot_sweep(void) {
   beep(BOOT_SWEEP_HZ2, BOOT_SWEEP_MS2);
   delay_ms_usb(BOOT_SWEEP_ALL_MS);
 
-  pixels_off();
+  in_boot_sweep = 0;
+  /* Enter soft white lamp mode until a host connects and sends status. */
+  show_lamp(LAMP_WHITE_LEVEL);
 }
 
 void main(void) {
@@ -398,11 +484,38 @@ void main(void) {
   memset(frame, 0, sizeof(frame));
   USB_init();
   boot_sweep();
+  start_t1_1ms();
 
   for (;;) {
     USB_interrupt();
     if (CDC_available()) {
       feed_char(CDC_read());
+    }
+    if (resume_restore && (!USB_ENUM_OK || !(USB_MIS_ST & bUMS_SUSPEND))) {
+      resume_restore = 0;
+      if (host_connected) {
+        show_frame();
+      } else {
+        show_lamp(LAMP_WHITE_LEVEL);
+      }
+    }
+    if (lamp_pending && (!USB_ENUM_OK || !(USB_MIS_ST & bUMS_SUSPEND))) {
+      lamp_pending = 0;
+      if (!host_connected) {
+        show_lamp(LAMP_WHITE_LEVEL);
+      }
+    }
+    if (TF1) {
+      start_t1_1ms();
+      if (host_connected) {
+        if (++host_idle_ms >= HOST_TIMEOUT_MS) {
+          host_connected = 0;
+          host_idle_ms = 0;
+          if (!USB_ENUM_OK || !(USB_MIS_ST & bUMS_SUSPEND)) {
+            show_lamp(LAMP_WHITE_LEVEL);
+          }
+        }
+      }
     }
   }
 }
