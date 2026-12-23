@@ -1,0 +1,224 @@
+[
+  {
+    "name": "Success",
+    "tracks": [
+      {
+        "duration_ms": 359,
+        "notes_actual_hz_ms": [[1041.67, 35], [1329.79, 35], [1562.5, 35], [2083.33, 230]],
+        "reference": true,
+        "audio": "success-current.wav",
+        "title": "Current success"
+      },
+      {
+        "duration_ms": 346,
+        "score_ms_and_voices": [[48, "C6"], [46, "E6"], [60, "G6"], [192, "C7 G6 E6"]],
+        "audio": "success-rise.wav",
+        "title": "Rise"
+      },
+      {
+        "duration_ms": 397,
+        "score_ms_and_voices": [[93, "E6"], [79, "G6 C6"], [225, "C6 E6 G5"]],
+        "audio": "success-bloom.wav",
+        "title": "Bloom"
+      },
+      {
+        "duration_ms": 346,
+        "score_ms_and_voices": [[72, "D6"], [68, "G6"], [206, "G6 B5 D6"]],
+        "audio": "success-spark.wav",
+        "title": "Spark"
+      },
+      {
+        "title": "Glint",
+        "audio": "success-glint.wav",
+        "duration_ms": 338,
+        "score_ms_and_voices": [[70, "E6"], [60, "G6"], [208, "B6 E6 Ab6"]]
+      },
+      {
+        "title": "Skip",
+        "audio": "success-skip.wav",
+        "duration_ms": 338,
+        "score_ms_and_voices": [[57, "G6"], [22, ""], [59, "B6"], [200, "D7 G6 B6"]]
+      },
+      {
+        "title": "Doorbell",
+        "audio": "success-doorbell.wav",
+        "duration_ms": 309,
+        "score_ms_and_voices": [[87, "E7"], [222, "C#7 A6 E6"]]
+      },
+      {
+        "title": "Fanfare",
+        "audio": "success-fanfare.wav",
+        "duration_ms": 390,
+        "score_ms_and_voices": [[55, "C6"], [56, "C6"], [68, "G6"], [211, "C7 G6"]]
+      }
+    ]
+  },
+  {
+    "name": "Failure / blocked",
+    "tracks": [
+      {
+        "duration_ms": 449,
+        "notes_actual_hz_ms": [[1329.79, 55], [1562.5, 55], [1488.1, 55], [1736.11, 230]],
+        "reference": true,
+        "audio": "failure-current.wav",
+        "title": "Current blocked"
+      },
+      {
+        "duration_ms": 382,
+        "score_ms_and_voices": [[65, "A6"], [65, "F#6"], [60, "E6"], [192, "D6 F5 A5"]],
+        "audio": "failure-drop.wav",
+        "title": "Drop"
+      },
+      {
+        "duration_ms": 401,
+        "score_ms_and_voices": [[60, "E6"], [62, "G6"], [65, "F#6"], [214, "A6 Eb6"]],
+        "audio": "failure-question.wav",
+        "title": "Question"
+      },
+      {
+        "duration_ms": 352,
+        "score_ms_and_voices": [[84, "G6"], [78, "Eb6"], [190, "C6 G5 Eb5"]],
+        "audio": "failure-minor.wav",
+        "title": "Minor fall"
+      },
+      {
+        "title": "Knock",
+        "audio": "failure-knock.wav",
+        "duration_ms": 368,
+        "score_ms_and_voices": [[61, "F6"], [28, ""], [66, "F6"], [213, "B6 F6"]]
+      },
+      {
+        "title": "Detour",
+        "audio": "failure-detour.wav",
+        "duration_ms": 409,
+        "score_ms_and_voices": [[77, "G6"], [62, "Ab6"], [72, "E6"], [198, "F6 D6"]]
+      },
+      {
+        "title": "Sigh",
+        "audio": "failure-sigh.wav",
+        "duration_ms": 392,
+        "score_ms_and_voices": [[94, "F6 A5"], [77, "E6"], [221, "Eb6 G5 C6"]]
+      },
+      {
+        "title": "Stumble",
+        "audio": "failure-stumble.wav",
+        "duration_ms": 405,
+        "score_ms_and_voices": [[63, "D6"], [65, "Ab6"], [38, ""], [67, "F6"], [172, "B5 F6"]]
+      }
+    ]
+  },
+  {
+    "name": "Milestones",
+    "tracks": [
+      {
+        "title": "Samsung · Die Forelle (extended)",
+        "audio": "samsung-die-forelle-extended.wav",
+        "duration_ms": 24710,
+        "source": "https://www.lutins.org/music/scores/other/Die_Forelle.pdf",
+        "seconds_per_unit": 0.15,
+        "score_units_and_voices": [
+          [2, "E5"], [2, "A5"], [2, "A5"], [2, "C#6"], [2, "C#6"], [4, "A5"],
+          [2, "E5"], [2, "E5"], [3, "E5"], [1, "E5"], [1, "B5"], [1, "A5"],
+          [1, "Ab5"], [1, "F#5"], [6, "E5"], [2, "E5"], [2, "A5"], [2, "A5"],
+          [2, "C#6"], [2, "C#6"], [4, "A5"], [2, "E5"], [2, "A5"], [2, "Ab5"],
+          [1, "F#5"], [1, "Ab5"], [2, "A5"], [2, "Eb5"], [6, "E5"], [2, "E5"],
+          [2, "Ab5"], [2, "Ab5"], [1, "A5"], [1, "Ab5"], [1, "F#5"], [1, "Ab5"],
+          [4, "A5"], [2, "E5"], [2, "A5"], [2, "Ab5"], [2, "Ab5"], [1, "Ab5"],
+          [1, "D6"], [1, "B5"], [1, "Ab5"], [6, "A5"], [2, "A5"], [2, "F#5"],
+          [2, "F#5"], [2, "F#5"], [2, "A5"], [4, "A5"], [2, "E5"], [2, "E5"],
+          [3, "E5"], [1, "E5"], [2, "B5"], [2, "Ab5"], [4, "A5"], [2, ""],
+          [2, "A5"], [1, "Ab5"], [3, "F#5"], [1, "F#5"], [1, "A5"], [1, "Ab5"],
+          [1, "B5"], [4, "A5"], [2, "E5"], [2, "E5"], [3, "E5"], [1, "E5"],
+          [2, "B5"], [2, "Ab5"], [6, "A5 E5 C#5"], [2, ""]
+        ]
+      },
+      {
+        "title": "Mozart · Piece in F, K. 33b (extended)",
+        "audio": "mozart-piece-in-f-k33b-extended.wav",
+        "duration_ms": 23510,
+        "source": "https://s9.imslp.org/files/imglnks/usimg/b/be/IMSLP986672-PMLP193752-Klavierst%C3%BCck-K.33b.pdf",
+        "linked_recording": "https://music.apple.com/us/album/piece-in-f-for-keyboard-k-33b/1452137022?i=1452137147",
+        "seconds_per_unit": 0.11,
+        "score_units_and_voices": [
+          [2, "C6"], [2, "C6"], [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"],
+          [2, "C6"], [4, "A5"], [2, "F5"], [2, "C6"], [2, "C6"], [1, "C6"],
+          [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [4, "A5"], [2, "F5"],
+          [2, "D6"], [2, "D6"], [1, "D6"], [1, "C6"], [1, "Bb5"], [1, "C6"],
+          [2, "D6"], [2, "Bb5"], [2, "G5"], [2, "D6"], [2, "C6"], [2, "C6"],
+          [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [2, "A5"],
+          [2, "F5"], [2, "C6"], [2, "Bb5"], [2, "Bb5"], [1, "Bb5"], [1, "A5"],
+          [1, "G5"], [1, "A5"], [2, "Bb5"], [2, "G5"], [2, "E5"], [2, "Bb5"],
+          [2, "A5"], [1, "G5"], [1, "F5"], [2, "G5"], [1, "F5"], [1, "E5"],
+          [4, "F5"], [4, "F5 C5"], [2, ""], [2, "G5"], [1, "G5"], [1, "F5"],
+          [1, "E5"], [1, "F5"], [1, "G5"], [1, "F5"], [1, "E5"], [1, "F5"],
+          [1, "G5"], [1, "F5"], [1, "E5"], [1, "F5"], [2, "G5"], [4, "E5"],
+          [2, "C5"], [2, ""], [2, "C6"], [1, "C6"], [1, "Bb5"], [1, "A5"],
+          [1, "Bb5"], [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"], [1, "C6"],
+          [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [4, "A5"], [2, "F5"],
+          [2, ""], [2, "D6"], [1, "D6"], [1, "C6"], [1, "Bb5"], [1, "C6"],
+          [2, "D6"], [2, "Bb5"], [2, "G5"], [2, "D6"], [2, ""], [2, "C6"],
+          [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [2, "A5"],
+          [2, "F5"], [2, "C6"], [2, ""], [2, "Bb5"], [1, "Bb5"], [1, "A5"],
+          [1, "G5"], [1, "A5"], [2, "Bb5"], [2, "G5"], [2, "E5"], [2, "Bb5"],
+          [2, "A5"], [1, "G5"], [1, "F5"], [2, "G5"], [1, "F5"], [1, "E5"],
+          [2, "F5"], [1, "C5"], [1, "A4"], [6, "F5 C5 A4"]
+        ],
+        "arrangement": "All 26 bars once. Grace notes and repeats omitted; cadences voiced for piezo."
+      },
+      {
+        "title": "Mozart · March in C, K. 408 No. 1 (extended)",
+        "audio": "mozart-march-in-c-k408-1-extended.wav",
+        "duration_ms": 23450,
+        "source": "https://dme.mozarteum.at/DME/objs/ed/ucb20_202_137.jpg",
+        "linked_recording": "https://music.apple.com/us/album/3-marches-kv408-no-1-in-c-major/1452137022?i=1452137151",
+        "seconds_per_unit": 0.128,
+        "score_units_and_voices": [
+          [8, "C6 G5 E5"], [6, "C5"], [2, "C5"], [4, "C5"], [4, "E5"], [4, "G5"],
+          [4, ""], [3, "G5 E5 C5"], [1, "A5"], [3, "F5"], [1, "G5"], [3, "E5"],
+          [1, "F5"], [3, "D5"], [1, "E5"], [4, "C5"], [4, "E5"], [4, "G5"],
+          [4, ""], [3, "G5"], [1, "A5"], [3, "F5"], [1, "G5"], [3, "E5"],
+          [1, "F5"], [3, "D5"], [1, "E5"], [4, "C5"], [3, "C6"], [1, "C6"],
+          [4, "C6 A5 F5"], [2, "C6"], [1, "B5"], [1, "A5"], [4, "G5"], [3, "C6"],
+          [1, "C6"], [4, "C6"], [2, "C6"], [1, "B5"], [1, "A5"], [4, "G5 C5 E5"],
+          [4, ""], [2, "G5"], [2, "E5"], [2, "A5"], [2, "G5"], [2, "F5"],
+          [2, "D5"], [2, "G5"], [2, "F5"], [2, "E5"], [2, "C5"], [2, "F5"],
+          [2, "E5"], [4, "D5"], [3, "G5"], [1, "G5"], [2, "E5"], [2, "G5"],
+          [2, "C5"], [2, "C6"], [4, "B5 G5 D5"], [3, "G5"], [1, "G5"], [2, "E5"],
+          [2, "G5"], [2, "C5"], [6, "C6 G5 E5"]
+        ],
+        "arrangement": "Keyboard score, bars 1–11. Grace notes omitted. Six chord accents and a held tonic at the cut."
+      },
+      {
+        "title": "Mendelssohn · String Symphony No. 2: I. Allegro (extended)",
+        "audio": "mendelssohn-string-symphony-2-allegro-extended.wav",
+        "duration_ms": 24852,
+        "source": "https://s9.imslp.org/files/imglnks/usimg/a/ae/IMSLP101017-PMLP207271-Mendelssohn%2C_Felix_-_Sinfonia_for_String_no._02_in_D_major_MWV_N_2.pdf",
+        "linked_recording": "https://music.apple.com/us/album/string-symphony-no-2-in-d-major-mwv-n-2-i-allegro/1567282347?i=1567282351",
+        "seconds_per_unit": 0.101,
+        "score_units_and_voices": [
+          [6, "D5"], [1, "F#5"], [1, "A5"], [2, "D5"], [1, "F#5"], [1, "A5"],
+          [2, "D5"], [1, "F#5"], [1, "A5"], [2, "D5"], [1, "E5"], [1, "F#5"],
+          [1, "G5"], [1, "A5"], [1, "B5"], [1, "C#6"], [2, "D6"], [2, "A5"],
+          [2, "F#5"], [2, "D5"], [2, "B5 G5"], [2, "G5"], [2, "E5"], [2, "B4"],
+          [2, "G6"], [2, "E6"], [2, "C#6"], [2, "G5"], [4, "C#7 A6 E6"], [4, "D7"],
+          [2, "A6"], [1, "F#6"], [1, "D6"], [2, "D7"], [2, "C#7"], [2, "B6"],
+          [2, "B6"], [4, "E7"], [2, "D7 A6 F#6"], [1, "A5"], [1, "F#5"], [2, "D6"],
+          [2, "C#6"], [2, "B5"], [1, "C#6"], [1, "D6"], [6, "E6"], [2, "C#6"],
+          [6, "F#6"], [1, "D6"], [1, "E6"], [5, "G6"], [1, "F#6"], [1, "E6"],
+          [1, "D6"], [1, "C#6"], [1, "B5"], [1, "A5"], [1, "G5"], [1, "F#5"],
+          [1, "A5"], [1, "G5"], [1, "F#5"], [1, "G5"], [1, "B5"], [1, "A5"],
+          [1, "G5"], [4, "A5"], [4, ""], [2, "B5 D5"], [1, "G5"], [1, "E5"],
+          [2, "E6"], [2, "D6"], [2, "C#6"], [2, "C#6"], [4, "A6"], [2, "B5"],
+          [1, "G5"], [1, "E5"], [2, "E6"], [2, "D6"], [2, "C#6"], [2, "A5"],
+          [2, "A6"], [2, "D6"], [10, "G6 B5"], [2, "E6"], [2, "A6"], [2, "G6"],
+          [10, "F#6 A5"], [2, "D6"], [2, "B5"], [2, "F#6"], [4, "B6"], [2, "B5"],
+          [2, "Bb6"], [2, "Ab6"], [2, "F#6"], [2, "E6"], [2, "D6"], [1, "C#6"],
+          [1, "B5"], [1, "A5"], [1, "B5"], [1, "C#6"], [1, "D6"], [1, "E6"],
+          [1, "F#6"], [2, "G6"], [2, "E6"], [2, "C#6"], [2, "A5"], [4, "F#6 A5"],
+          [4, "F6 A5"], [10, "E6 A5 C#6"]
+        ],
+        "arrangement": "Opening Allegro, bars 1–15; first violin one octave up, nine chord accents, held A-major cadence. Cross-checked against the Notenschreiber violin I part."
+      }
+    ]
+  }
+]
