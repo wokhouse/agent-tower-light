@@ -35,6 +35,7 @@ import {
   WorkspaceEntrySchema,
   computeTowerTransition,
   formatChirpCommand,
+  formatLampCommand,
   formatStateCommand,
   lightsEqual,
   parseWorkspaceCliOutput,
@@ -69,6 +70,8 @@ interface ControllerState {
   lastClientWorkspaces: readonly NormalizedWorkspace[] | null;
   activeSource: SyncSource;
   syncedHosts: number;
+  lampEngaged: boolean;
+  lastSentLampBrightness: number | null;
   lastLoggedError: string | null;
   refreshInFlight: boolean;
   disposed: boolean;
@@ -162,6 +165,8 @@ export const startTowerController = (
     lastClientWorkspaces: null,
     activeSource: "none",
     syncedHosts: 0,
+    lampEngaged: false,
+    lastSentLampBrightness: null,
     lastLoggedError: null,
     refreshInFlight: false,
     disposed: false,
@@ -235,7 +240,21 @@ export const startTowerController = (
       return;
     }
 
-    const sent = await pushLightsToHardware(snapshot.lights, forceWrite || !stillConnected);
+    /* A hand-set lamp outranks the mirror until the user turns it off. The lamp frame
+       is re-asserted after a drop or a brightness change: that write is what reopens
+       the transport, and the board comes back at the set level instead of the firmware
+       default. Counts and chirps keep running over a white tower. */
+    let sent = true;
+    if (state.lampEngaged) {
+      if (!stillConnected || state.lastSentLampBrightness !== state.settings.brightness) {
+        sent = await transport.sendLine(formatLampCommand(state.settings.brightness));
+        if (sent) {
+          state.lastSentLampBrightness = state.settings.brightness;
+        }
+      }
+    } else {
+      sent = await pushLightsToHardware(snapshot.lights, forceWrite || !stillConnected);
+    }
     if (!sent || suppressChirp || chirp === null) {
       return;
     }
@@ -348,6 +367,8 @@ export const startTowerController = (
       return;
     }
     if (!state.settings.enabled) {
+      state.lampEngaged = false;
+      state.lastSentLampBrightness = null;
       void pushLightsToHardware(EMPTY_LIGHTS, true);
       return;
     }
@@ -374,6 +395,7 @@ export const startTowerController = (
       counts: state.previousSnapshot?.counts ?? EMPTY_COUNTS,
       syncSource: state.activeSource,
       syncedHosts: state.syncedHosts,
+      lamp: state.lampEngaged,
     };
   });
 
@@ -398,23 +420,51 @@ export const startTowerController = (
     return { ok: true };
   });
 
+  const renderCurrentState = async (paseo: PaseoApi): Promise<void> => {
+    if (isClientSyncFresh() && state.lastClientWorkspaces !== null) {
+      await applyWorkspaces(state.lastClientWorkspaces, true, true);
+      return;
+    }
+    const apiWorkspaces = await fetchWorkspacesFromApi(paseo);
+    if (apiWorkspaces !== null) {
+      await applyWorkspaces(apiWorkspaces, true, true);
+    } else {
+      await refreshFromSource(true, true);
+    }
+  };
+
   const runTestAction = async (
     action: TowerTestAction,
     paseo: PaseoApi,
   ): Promise<{ ok: boolean; message: string }> => {
     const brightness = state.settings.brightness;
+    if (action === "lamp_on") {
+      const ok = await transport.sendLine(formatLampCommand(brightness));
+      if (ok) {
+        state.lampEngaged = true;
+        state.lastSentLampBrightness = brightness;
+      }
+      return {
+        ok,
+        message: ok ? "Lamp mode on; mirroring paused" : "Tower not connected",
+      };
+    }
+    if (action === "lamp_off") {
+      state.lampEngaged = false;
+      state.lastSentLampBrightness = null;
+      state.testHoldUntil = 0;
+      await renderCurrentState(paseo);
+      const connected = transport.getStatus().connected;
+      return {
+        ok: connected,
+        message: connected ? "Lamp mode off; mirroring resumed" : "Tower not connected",
+      };
+    }
     if (action === "sync") {
       state.testHoldUntil = 0;
-      if (isClientSyncFresh() && state.lastClientWorkspaces !== null) {
-        await applyWorkspaces(state.lastClientWorkspaces, true, true);
-      } else {
-        const apiWorkspaces = await fetchWorkspacesFromApi(paseo);
-        if (apiWorkspaces !== null) {
-          await applyWorkspaces(apiWorkspaces, true, true);
-        } else {
-          await refreshFromSource(true, true);
-        }
-      }
+      state.lampEngaged = false;
+      state.lastSentLampBrightness = null;
+      await renderCurrentState(paseo);
       const connected = transport.getStatus().connected;
       return {
         ok: connected,
@@ -426,6 +476,8 @@ export const startTowerController = (
       const ok = await transport.sendLine("O\n");
       if (ok) {
         state.lastSentLights = EMPTY_LIGHTS;
+        state.lampEngaged = false;
+        state.lastSentLampBrightness = null;
       }
       return { ok, message: ok ? "Tower turned off (5 s preview)" : "Tower not connected" };
     }
@@ -455,6 +507,8 @@ export const startTowerController = (
     if (ok) {
       state.lastSentLights = testLights;
       state.lastSentBrightness = brightness;
+      state.lampEngaged = false;
+      state.lastSentLampBrightness = null;
     }
     return { ok, message: ok ? `Lit ${action} band (5 s preview)` : "Tower not connected" };
   };

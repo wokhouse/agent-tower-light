@@ -1,15 +1,17 @@
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { useHosts, useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { CLIENT_HEARTBEAT_MS } from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
   towerSettings,
   towerSyncWorkspacesRpc,
+  towerTestRpc,
   type SyncedWorkspaceInput,
 } from "../shared/contracts";
+import { SwitchRow } from "./switch-row";
 import { useTowerStatusView } from "./status-query";
 
 const BRIDGE_UI = {
@@ -40,8 +42,37 @@ const ACTIVE_INDICATORS: ReadonlySet<string> = new Set([
 
 function TowerStatusPopover({ theme }: PluginPopoverProps) {
   const hosts = useHosts();
-  const { status, unavailableReason } = useTowerStatusView();
+  const { status, unavailableReason, refetch } = useTowerStatusView();
+  const settings = useSettings(towerSettings);
+  const runTest = useRpc(towerTestRpc);
+  const [actionError, setActionError] = useState<string | null>(null);
   const onlineHosts = hosts.filter((entry) => entry.status === "online");
+
+  const values = settings.status === "ready" ? settings.values : DEFAULT_TOWER_SETTINGS;
+  const revision = settings.status === "ready" ? settings.revision : null;
+  const hardwareReady = status !== null && status.connected;
+
+  const togglePiezo = (): void => {
+    if (revision === null) {
+      return;
+    }
+    void settings.save({ ...values, soundEnabled: !values.soundEnabled }, revision);
+  };
+
+  const toggleLamp = async (): Promise<void> => {
+    /* Turning a held lamp off must stay possible while the board is unreachable. */
+    if (status === null || (!hardwareReady && !status.lamp)) {
+      return;
+    }
+    const result = await runTest({
+      action: status.lamp ? "lamp_off" : "lamp_on",
+    }).catch((error: unknown) => ({
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    }));
+    setActionError(result.ok ? null : result.message);
+    await refetch();
+  };
 
   return (
     <View style={{ padding: BRIDGE_UI.popoverPadding, gap: BRIDGE_UI.popoverGap }}>
@@ -71,6 +102,27 @@ function TowerStatusPopover({ theme }: PluginPopoverProps) {
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: BRIDGE_UI.bodyFontSize }}>
         {`Blocked ${status?.counts.blocked ?? 0} · Finished ${status?.counts.finished ?? 0} · Working ${status?.counts.working ?? 0}`}
       </Text>
+      <SwitchRow
+        label="Desk Lamp"
+        value={status?.lamp ?? false}
+        disabled={!hardwareReady && !status?.lamp}
+        onToggle={() => {
+          void toggleLamp();
+        }}
+        colors={theme.colors}
+      />
+      <SwitchRow
+        label="Piezo Sound"
+        value={values.soundEnabled}
+        disabled={settings.status !== "ready" || settings.saving}
+        onToggle={togglePiezo}
+        colors={theme.colors}
+      />
+      {(actionError ?? settings.saveError) ? (
+        <Text style={{ color: theme.colors.statusWarning, fontSize: BRIDGE_UI.bodyFontSize }}>
+          {actionError ?? settings.saveError}
+        </Text>
+      ) : null}
       {onlineHosts.length > 1 ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: BRIDGE_UI.bodyFontSize }}>
           {`Hosts: ${onlineHosts.map((entry) => entry.label).join(", ")}`}

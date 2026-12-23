@@ -10,6 +10,7 @@ const LIVE_STATUS: TowerStatus = {
   counts: { blocked: 0, finished: 0, working: 1 },
   syncSource: "client",
   syncedHosts: 1,
+  lamp: false,
 };
 
 describe("resolveTowerStatusView", () => {

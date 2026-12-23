@@ -396,4 +396,78 @@ describe("startTowerController", () => {
 
     await dispose();
   });
+
+  it("holds a hand-set desk lamp across state changes and resumes mirroring when turned off", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
+    expect(harness.getStatusRpc().lamp).toBe(false);
+
+    const on = await harness.callTestRpc("lamp_on");
+    expect(on.ok).toBe(true);
+    expect(harness.sentLines.at(-1)).toBe(`L ${DEFAULT_BRIGHTNESS}\n`);
+    expect(harness.getStatusRpc().lamp).toBe(true);
+
+    /* Mirroring stays quiet so the white channels survive, but counts still track */
+    harness.setWorkspaces([ws("w1", "attention")]);
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.filter((line) => line.startsWith("S "))).toHaveLength(1);
+    expect(harness.getStatusRpc().counts.finished).toBe(1);
+
+    const off = await harness.callTestRpc("lamp_off", [
+      { workspaceId: "w1", status: "attention", background: false },
+    ]);
+    expect(off.ok).toBe(true);
+    expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} 0\n`);
+    expect(harness.getStatusRpc().lamp).toBe(false);
+
+    await dispose();
+  });
+
+  it("re-asserts a held lamp after a USB drop and follows brightness changes", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+
+    await harness.callTestRpc("lamp_on");
+    expect(harness.sentLines.filter((line) => line === `L ${DEFAULT_BRIGHTNESS}\n`)).toHaveLength(1);
+
+    /* A drop must not silence the plugin: the lamp frame is what reopens the port */
+    harness.setConnected(false);
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.filter((line) => line === `L ${DEFAULT_BRIGHTNESS}\n`)).toHaveLength(2);
+    expect(harness.sentLines.filter((line) => line.startsWith("S "))).toHaveLength(1);
+    expect(harness.getStatusRpc().lamp).toBe(true);
+
+    /* Raising brightness re-asserts at the new level rather than the firmware default */
+    harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, brightness: 52 });
+    await flushMicrotasks();
+    expect(harness.sentLines.at(-1)).toBe("L 52\n");
+    expect(harness.getStatusRpc().lamp).toBe(true);
+
+    await dispose();
+  });
+
+  it("mutes chirps when Piezo Sound is turned off without stopping light updates", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+
+    harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, soundEnabled: false });
+    await flushMicrotasks();
+
+    harness.setWorkspaces([ws("w1", "attention")]);
+    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe(`S 0 ${DEFAULT_BRIGHTNESS} 0\n`);
+    expect(harness.sentLines.filter((line) => line.startsWith("C "))).toEqual([]);
+
+    await dispose();
+  });
 });

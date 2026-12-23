@@ -5,6 +5,7 @@ import {
   clampBrightness,
   computeTowerTransition,
   formatChirpCommand,
+  formatLampCommand,
   formatStateCommand,
   parseWorkspaceCliOutput,
   summarizeWorkspaces,
@@ -166,6 +167,9 @@ describe("command formatting and USB discovery", () => {
     expect(clampBrightness(0)).toBe(BRIGHTNESS_RANGE.min);
     expect(formatChirpCommand("blocked")).toBe("C B\n");
     expect(formatChirpCommand("finished")).toBe("C F\n");
+    expect(formatLampCommand(DEFAULT_BRIGHTNESS)).toBe("L 28\n");
+    expect(formatLampCommand(999)).toBe(`L ${BRIGHTNESS_RANGE.max}\n`);
+    expect(formatLampCommand(1)).toBe(`L ${BRIGHTNESS_RANGE.min}\n`);
   });
 
   it("extracts IOCalloutDevice from both AppleUSBACMData and IOUSBHostDevice ioreg output", () => {

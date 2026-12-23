@@ -61,6 +61,7 @@ export const TowerStatusSchema = z.object({
   counts: TowerCountsSchema,
   syncSource: SyncSourceSchema,
   syncedHosts: z.number().int().nonnegative(),
+  lamp: z.boolean(),
 });
 
 export type TowerStatus = z.infer<typeof TowerStatusSchema>;
@@ -73,6 +74,8 @@ export const TowerTestActionSchema = z.enum([
   "chirp_finished",
   "off",
   "sync",
+  "lamp_on",
+  "lamp_off",
 ]);
 
 export type TowerTestAction = z.infer<typeof TowerTestActionSchema>;

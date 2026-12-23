@@ -162,6 +162,13 @@ export const formatStateCommand = (lights: TowerLights, brightness: number): str
 export const formatChirpCommand = (kind: Exclude<TowerChirpKind, null>): string =>
   kind === "blocked" ? "C B\n" : "C F\n";
 
+/**
+ * Lamp frames are the white channels only; the firmware clears them on the next
+ * `S`/`O`, so resuming mirroring needs no extra command beyond a state re-render.
+ */
+export const formatLampCommand = (brightness: number): string =>
+  `L ${clampBrightness(brightness)}\n`;
+
 export const lightsEqual = (left: TowerLights | null, right: TowerLights): boolean =>
   left !== null &&
   left.blocked === right.blocked &&
