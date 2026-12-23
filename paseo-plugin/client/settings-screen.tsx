@@ -1,17 +1,17 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { BRIGHTNESS_PRESETS, STATUS_REFETCH_INTERVAL_MS } from "../shared/constants";
+import { BRIGHTNESS_PRESETS } from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
   towerSettings,
-  towerStatusRpc,
   towerTestRpc,
   type TowerSettingsValues,
   type TowerTestAction,
 } from "../shared/contracts";
+import { useTowerStatusView } from "./status-query";
 
 const UI = {
   borderWidth: 1,
@@ -137,19 +137,13 @@ const TEST_ACTIONS: readonly { readonly action: TowerTestAction; readonly label:
 
 export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(towerSettings);
-  const fetchStatus = useRpc(towerStatusRpc);
   const runTest = useRpc(towerTestRpc);
-
-  const statusQuery = useQuery({
-    queryKey: ["agent-tower-light", "status"],
-    queryFn: () => fetchStatus({}),
-    refetchInterval: STATUS_REFETCH_INTERVAL_MS,
-  });
+  const { status, unavailableReason, refetch } = useTowerStatusView();
 
   const testMutation = useMutation({
     mutationFn: (action: TowerTestAction) => runTest({ action }),
     onSuccess: () => {
-      void statusQuery.refetch();
+      void refetch();
     },
   });
 
@@ -229,7 +223,6 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     [layout.compact, theme.colors],
   );
 
-  const status = statusQuery.data;
   const syncSummary =
     status?.syncSource === "client"
       ? `Live sync · ${status.syncedHosts} host${status.syncedHosts === 1 ? "" : "s"}`
@@ -238,7 +231,7 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         : null;
   const connectionSummary = status?.connected
     ? `Connected on ${status.port ?? "USB"}${syncSummary ? ` (${syncSummary})` : ""}`
-    : (status?.lastError ?? "Disconnected");
+    : (unavailableReason ?? status?.lastError ?? "Disconnected");
 
   const bands = [
     {
