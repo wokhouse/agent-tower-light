@@ -6,12 +6,16 @@ import {
   SETTINGS_ID,
   SETTINGS_VERSION,
 } from "./constants";
+import { DEFAULT_MILESTONE_TUNE, MILESTONE_TUNE_IDS } from "./milestones";
+
+export const MilestoneTuneSchema = z.enum(MILESTONE_TUNE_IDS);
 
 export const TowerSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   soundEnabled: z.boolean().default(true),
   chirpOnBlocked: z.boolean().default(true),
   chirpOnFinished: z.boolean().default(true),
+  milestoneTune: MilestoneTuneSchema.default(DEFAULT_MILESTONE_TUNE),
   brightness: z
     .number()
     .int()
@@ -70,8 +74,11 @@ export const TowerTestActionSchema = z.enum([
   "blocked",
   "finished",
   "working",
+  "all_on",
   "chirp_blocked",
   "chirp_finished",
+  "preview_tune",
+  "stop_preview",
   "off",
   "sync",
   "lamp_on",
@@ -98,6 +105,7 @@ export const towerTestRpc = defineRpc({
   name: "tower.test",
   input: z.object({
     action: TowerTestActionSchema,
+    tune: MilestoneTuneSchema.optional(),
   }),
   output: z.object({
     ok: z.boolean(),

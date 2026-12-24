@@ -12,6 +12,7 @@ import {
   TOWER_USB_VENDOR_ID,
 } from "../shared/constants";
 import { playMilestoneScore, type MilestoneResult } from "./milestone-playback";
+import type { MilestoneNote } from "./milestone-score";
 import { claimLinuxTowerTty, configureTowerTty, releaseTowerTty, requireFreeLinuxTower, TtyHelperTimeout } from "./tower-tty";
 
 const USB_DEVICE_SPLIT_PATTERN = /(?=\+-o [^\n]+<class (?:AppleUSBACMData|IOUSBHostDevice))/;
@@ -100,7 +101,7 @@ export interface TowerTransport {
   readonly checkConnection: () => Promise<boolean>;
   readonly sendLine: (line: string) => Promise<boolean>;
   /** Only `unavailable` permits a legacy fallback. */
-  readonly playMilestone?: (signal: AbortSignal) => Promise<MilestoneResult>;
+  readonly playMilestone?: (signal: AbortSignal, notes?: readonly MilestoneNote[]) => Promise<MilestoneResult>;
   /** Explicit mute or newly blocked only, not routine status or shutdown. */
   readonly stopMilestone?: () => Promise<void>;
   readonly getStatus: () => {
@@ -378,7 +379,7 @@ export const createTowerTransport = (
     }
   };
 
-  const playMilestone = (externalSignal: AbortSignal): Promise<MilestoneResult> => {
+  const playMilestone = (externalSignal: AbortSignal, notes?: readonly MilestoneNote[]): Promise<MilestoneResult> => {
     if (closed || externalSignal.aborted || playback || stopping || performance.now() < uncertainUntil) {
       return Promise.resolve("interrupted");
     }
@@ -410,7 +411,7 @@ export const createTowerTransport = (
             uncertainUntil = Math.max(uncertainUntil, leaseUntil);
             drop(current, true);
           },
-        }, AbortSignal.any([signal, current.detached.signal]));
+        }, AbortSignal.any([signal, current.detached.signal]), notes);
         if (link === current && (result === "played" || lastWrite === "X S")) uncertain = null;
         return result;
       }).finally(() => { playback = null; });

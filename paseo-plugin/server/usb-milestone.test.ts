@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MILESTONE_DURATION_MS, MILESTONE_NOTES } from "./milestone-score";
+import { MILESTONE_DURATION_MS, MILESTONE_NOTES, MILESTONE_SCORES } from "./milestone-score";
 import { createTowerTransport, discoverTowerDevice, type TowerTransport } from "./usb";
 import * as tty from "./tower-tty";
 
@@ -190,6 +190,16 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     expect(duringPlayback.join("\n").split("X K").every((segment) =>
       segment.split("\n").filter((line) => /^X [NF]/.test(line)).length <= 2)).toBe(true);
     expect(fixture.renewals.slice(1).every((ts, i) => ts - fixture.renewals[i] < 800)).toBe(true);
+  });
+
+  it("sends only the requested preview rows and seals a short score before Start", async () => {
+    const fixture = await makeTower(" X1");
+    const transport = makeTransport(fixture);
+    const notes = MILESTONE_SCORES["mozart-march"].slice(0, 4);
+    expect(await transport.playMilestone?.(new AbortController().signal, notes)).toBe("played");
+    expect(fixture.lines.filter(line => line.startsWith("X N "))).toEqual(notes.map(row => `X N ${row.join(" ")}`));
+    expect(fixture.lines.indexOf("X F")).toBeLessThan(fixture.lines.indexOf("X G"));
+    expect(fixture.lines).not.toContain("C F");
   });
 
   it("refuses a port already owned by another process", async () => {

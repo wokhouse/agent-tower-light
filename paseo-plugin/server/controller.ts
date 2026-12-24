@@ -29,6 +29,8 @@ import {
   type TowerStatus,
   type TowerTestAction,
 } from "../shared/contracts";
+import type { MilestoneTuneId } from "../shared/milestones";
+import { MILESTONE_SCORES } from "./milestone-score";
 import {
   EMPTY_COUNTS,
   EMPTY_LIGHTS,
@@ -47,6 +49,7 @@ import { createTowerTransport, type TowerTransport } from "./usb";
 
 const LOCAL_HOST_COUNT = 1;
 const MILESTONE_MIN_MS = 30 * 60_000;
+const PREVIEW_MAX_MS = 5000;
 // A matching attention update usually arrives immediately. Do not carry a
 // completion forward to an unrelated success after a source gap or restart.
 const MILESTONE_MATCH_MS = 15_000;
@@ -222,7 +225,7 @@ export const startTowerController = (
   let hostLookupInFlight = false;
   let successGeneration = 0;
   let pending: { run: ObservedTurn; deadline: number; timer: ReturnType<typeof setTimeout> } | null = null;
-  let milestone: { abort: AbortController; done: Promise<void>; checking: ObservedTurn | null } | null = null;
+  let milestone: { abort: AbortController; done: Promise<void>; checking: ObservedTurn | null; preview?: true } | null = null;
 
   const stopMilestone = (explicit = false): Promise<void> | undefined => {
     const current = milestone;
@@ -254,7 +257,7 @@ export const startTowerController = (
         return;
       }
       if (milestone?.abort === abort) milestone.checking = null;
-      const result = await transport.playMilestone?.(abort.signal);
+      const result = await transport.playMilestone?.(abort.signal, MILESTONE_SCORES[state.settings.milestoneTune]);
       if (result === "unavailable" && !abort.signal.aborted && canChirpFinished()) {
         await transport.sendLine(formatChirpCommand("finished"));
       }
@@ -761,7 +764,42 @@ export const startTowerController = (
   const runTestAction = async (
     action: TowerTestAction,
     paseo: PaseoApi,
+    tune: MilestoneTuneId = state.settings.milestoneTune,
   ): Promise<{ ok: boolean; message: string }> => {
+    if (action === "stop_preview") {
+      if (milestone?.preview) await stopMilestone(true);
+      return { ok: true, message: "Preview stop requested" };
+    }
+    if (action === "preview_tune") {
+      if (state.disposed || !state.settings.enabled || !state.settings.soundEnabled) {
+        return { ok: false, message: "Enable tower sound to preview a tune" };
+      }
+      if (state.previousSnapshot?.lights.blocked) {
+        return { ok: false, message: "Clear the blocked workspace before previewing" };
+      }
+      if (!transport.playMilestone) return { ok: false, message: "Tune previews require X1 firmware" };
+      if (milestone !== null) return { ok: false, message: "Tower already playing" };
+      cancelSuccess();
+      const abort = new AbortController();
+      const score = MILESTONE_SCORES[tune];
+      let ms = 0;
+      const end = score.findIndex(([duration]) => (ms += duration) > PREVIEW_MAX_MS);
+      const notes = end === -1 ? score : score.slice(0, end);
+      const play = transport.playMilestone;
+      const result = Promise.resolve().then(() => abort.signal.aborted ? "interrupted" as const : play(abort.signal, notes))
+        .catch((error: unknown) => {
+          console.error(`[agent-tower-light] Tune preview: ${String(error)}`);
+          return "interrupted" as const;
+        }).finally(() => {
+          if (milestone?.abort === abort) milestone = null;
+        });
+      milestone = { abort, done: result.then(() => {}), checking: null, preview: true };
+      switch (await result) {
+        case "played": return { ok: true, message: "Preview played" };
+        case "unavailable": return { ok: false, message: "Connect a tower with X1 firmware to preview" };
+        case "interrupted": return { ok: false, message: "Preview interrupted" };
+      }
+    }
     cancelSuccess();
     if (milestone !== null) await stopMilestone();
     const brightness = state.settings.brightness;
@@ -817,9 +855,9 @@ export const startTowerController = (
       return { ok, message: ok ? "Played finished chirp" : "Tower not connected" };
     }
     const testLights: TowerLights = {
-      blocked: action === "blocked",
-      finished: action === "finished",
-      working: action === "working",
+      blocked: action === "all_on" || action === "blocked",
+      finished: action === "all_on" || action === "finished",
+      working: action === "all_on" || action === "working",
     };
     state.testHoldUntil = now() + testHoldMs;
     const cmd = formatStateCommand(testLights, brightness);
@@ -837,10 +875,10 @@ export const startTowerController = (
       state.lampEngaged = false;
       state.lastSentLampBrightness = null;
     }
-    return { ok, message: ok ? `Lit ${action} band (5 s preview)` : "Tower not connected" };
+    return { ok, message: ok ? `Lit ${action === "all_on" ? "all bands" : `${action} band`} (5 s preview)` : "Tower not connected" };
   };
 
-  server.handle(towerTestRpc, (input, context) => runTestAction(input.action, context.paseo));
+  server.handle(towerTestRpc, (input, context) => runTestAction(input.action, context.paseo, input.tune));
 
   return async () => {
     state.disposed = true;

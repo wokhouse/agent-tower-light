@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { MILESTONE_DURATION_MS, MILESTONE_NOTES } from "./milestone-score";
+import { MILESTONE_NOTES, type MilestoneNote } from "./milestone-score";
 
 export type MilestoneResult = "played" | "unavailable" | "interrupted";
 
@@ -29,7 +29,9 @@ const checkDeadline = (deadline: number, signal: AbortSignal): void => {
 export const playMilestoneScore = async (
   channel: MilestoneChannel,
   signal: AbortSignal,
+  notes: readonly MilestoneNote[] = MILESTONE_NOTES,
 ): Promise<MilestoneResult> => {
+  const durationMs = notes.reduce((sum, [ms]) => sum + ms, 0);
   let buffer = "";
   let probing = false;
   let beginSubmitted = false;
@@ -109,8 +111,8 @@ export const playMilestoneScore = async (
     let sealed = false;
     const refill = async (count: number, budget: number, phase: "l" | "p", limit: number) => {
       let sent = 0;
-      while (sent < budget && count < QUEUE_CAPACITY && index < MILESTONE_NOTES.length) {
-        const row = MILESTONE_NOTES[index];
+      while (sent < budget && count < QUEUE_CAPACITY && index < notes.length) {
+        const row = notes[index];
         const note = await exchange(`N ${(v1 ? row : row.slice(0, 4)).join(" ")}`, limit);
         if (note.state !== phase || (phase === "l" && note.count !== count + 1)) {
           throw new Error("Unexpected tower queue state during refill");
@@ -119,7 +121,7 @@ export const playMilestoneScore = async (
         index++;
         sent++;
       }
-      if (index === MILESTONE_NOTES.length && !sealed && sent < budget) {
+      if (index === notes.length && !sealed && sent < budget) {
         const seal = await exchange("F", limit);
         if (seal.state !== phase) throw new Error("Tower did not seal its queue");
         sealed = true;
@@ -131,7 +133,7 @@ export const playMilestoneScore = async (
     await refill(0, QUEUE_CAPACITY + 1, "l", Infinity);
     const start = await exchange("G");
     if (start.state !== "p") throw new Error("Tower did not enter playback state");
-    const endBy = start.sentAt + MILESTONE_DURATION_MS + END_GRACE_MS;
+    const endBy = start.sentAt + durationMs + END_GRACE_MS;
     let leaseUntil = start.sentAt + LEASE_MS - LEASE_GUARD_MS;
     while (true) {
       const tick = await exchange("K", Math.min(endBy, leaseUntil));

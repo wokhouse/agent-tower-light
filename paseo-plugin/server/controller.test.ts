@@ -14,13 +14,17 @@ import {
   type TowerStatus,
   type TowerTestAction,
 } from "../shared/contracts";
+import type { MilestoneTuneId } from "../shared/milestones";
 import { startTowerController } from "./controller";
+import { MILESTONE_SCORES, type MilestoneNote } from "./milestone-score";
 import type { NormalizedWorkspace, ParseWorkspacesResult } from "./state";
 import type { TowerTransport } from "./usb";
 
 const POLL_MS = 1000;
 const TEST_HOLD_MS = 5000;
 const INITIAL_TIME_MS = 10_000;
+type TestInput = { action: TowerTestAction; tune?: MilestoneTuneId };
+type Playback = (signal: AbortSignal, notes?: readonly MilestoneNote[]) => Promise<"played" | "unavailable" | "interrupted">;
 
 interface FakeHarness {
   readonly server: PluginServerContext;
@@ -34,6 +38,7 @@ interface FakeHarness {
   readonly callTestRpc: (
     action: TowerTestAction,
     apiEntries?: readonly unknown[],
+    tune?: MilestoneTuneId,
   ) => Promise<{ ok: boolean; message: string }>;
   readonly callSyncWorkspacesRpc: (
     workspaces: readonly SyncedWorkspaceInput[],
@@ -55,7 +60,7 @@ const flushMicrotasks = async (): Promise<void> => {
 
 const createHarness = (
   initialWorkspaces: readonly NormalizedWorkspace[],
-  playMilestone?: (signal: AbortSignal) => Promise<"played" | "unavailable" | "interrupted">,
+  playMilestone?: Playback,
   stopMilestone?: () => Promise<void>,
 ): FakeHarness => {
   const mutable = {
@@ -74,7 +79,7 @@ const createHarness = (
         }) => Promise<{ ok: boolean }>)
       | null,
     testHandler: null as
-      | ((input: { action: TowerTestAction }, ctx: { paseo: PaseoApi }) => Promise<{ ok: boolean; message: string }>)
+      | ((input: TestInput, ctx: { paseo: PaseoApi }) => Promise<{ ok: boolean; message: string }>)
       | null,
   };
 
@@ -143,7 +148,7 @@ const createHarness = (
       }
       if (contract.name === "tower.test") {
         mutable.testHandler = handler as (
-          input: { action: TowerTestAction },
+          input: TestInput,
           ctx: { paseo: PaseoApi },
         ) => Promise<{ ok: boolean; message: string }>;
       }
@@ -181,7 +186,7 @@ const createHarness = (
       }
       return mutable.statusHandler();
     },
-    callTestRpc: async (action, apiEntries = []) => {
+    callTestRpc: async (action, apiEntries = [], tune) => {
       if (!mutable.testHandler) {
         throw new Error("tower.test handler not registered");
       }
@@ -190,7 +195,7 @@ const createHarness = (
           list: async () => ({ entries: apiEntries }),
         },
       } as unknown as PaseoApi;
-      return mutable.testHandler({ action }, { paseo: fakePaseo });
+      return mutable.testHandler({ action, tune }, { paseo: fakePaseo });
     },
     callSyncWorkspacesRpc: async (workspaces, hostCount) => {
       if (!mutable.syncHandler) {
@@ -225,7 +230,7 @@ const createHarness = (
 
 const startWithHarness = (
   initialWorkspaces: readonly NormalizedWorkspace[],
-  playMilestone?: (signal: AbortSignal) => Promise<"played" | "unavailable" | "interrupted">,
+  playMilestone?: Playback,
   stopMilestone?: () => Promise<void>,
 ): { readonly harness: FakeHarness; readonly dispose: () => Promise<void> } => {
   const harness = createHarness(initialWorkspaces, playMilestone, stopMilestone) as FakeHarness & {
@@ -257,6 +262,91 @@ afterEach(() => {
 });
 
 describe("startTowerController", () => {
+  it("uses the saved tune for a qualified completion", async () => {
+    vi.useFakeTimers();
+    const play = vi.fn<Playback>().mockResolvedValue("played");
+    const { harness, dispose } = startWithHarness([ws("w1", "running")], play);
+    harness.resolveInitialSettings({ ...DEFAULT_TOWER_SETTINGS, milestoneTune: "mozart-march" });
+    await flushMicrotasks();
+    await harness.emitHook("agent.turn.before", turn());
+    harness.advanceClock(31 * 60_000);
+    harness.setWorkspaces([ws("w1", "attention")]);
+    await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(play).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal), MILESTONE_SCORES["mozart-march"]);
+    await dispose();
+  });
+
+  it("previews just the chosen excerpt and can stop it without a success chirp", async () => {
+    vi.useFakeTimers();
+    const play = vi.fn<Playback>((signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve("interrupted"), { once: true });
+    }));
+    const { harness, dispose } = startWithHarness([], play);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    const preview = harness.callTestRpc("preview_tune", [], "amaryllis");
+    await flushMicrotasks();
+    expect(play).toHaveBeenCalledOnce();
+    const [signal, notes] = play.mock.calls[0];
+    expect(notes).toEqual(MILESTONE_SCORES.amaryllis.slice(0, notes?.length));
+    const duration = notes!.reduce((sum, [ms]) => sum + ms, 0);
+    expect(duration).toBeGreaterThan(4500);
+    expect(duration).toBeLessThanOrEqual(5000);
+    expect(await harness.callTestRpc("stop_preview")).toMatchObject({ ok: true });
+    expect(signal.aborted).toBe(true);
+    expect(await preview).toMatchObject({ ok: false, message: "Preview interrupted" });
+    expect(harness.sentLines).not.toContain("C F\n");
+    await dispose();
+  });
+
+  it("does not send a demo while muted or change the saved cue during a preview", async () => {
+    const play = vi.fn<Playback>().mockResolvedValue("played");
+    const { harness, dispose } = startWithHarness([], play);
+    harness.resolveInitialSettings({ ...DEFAULT_TOWER_SETTINGS, soundEnabled: false });
+    await flushMicrotasks();
+    expect(await harness.callTestRpc("preview_tune", [], "mozart-march")).toMatchObject({ ok: false });
+    expect(play).not.toHaveBeenCalled();
+    harness.emitSettings(DEFAULT_TOWER_SETTINGS);
+    expect(await harness.callTestRpc("preview_tune", [], "mozart-march")).toMatchObject({ ok: true });
+    expect(await harness.callTestRpc("preview_tune")).toMatchObject({ ok: true });
+    expect(play.mock.calls[1][1]?.[0]).toEqual(MILESTONE_SCORES["die-forelle"][0]);
+    await dispose();
+  });
+
+  it("does not start a preview until an existing block clears", async () => {
+    vi.useFakeTimers();
+    const play = vi.fn<Playback>().mockResolvedValue("played");
+    const { harness, dispose } = startWithHarness([ws("w1", "needs_input")], play);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await harness.callTestRpc("preview_tune")).toMatchObject({ ok: false });
+    expect(play).not.toHaveBeenCalled();
+    harness.setWorkspaces([ws("w1", "done")]);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(await harness.callTestRpc("preview_tune")).toMatchObject({ ok: true });
+    expect(play).toHaveBeenCalledOnce();
+    await dispose();
+  });
+
+  it("lights all three bands for five seconds and then restores live status without chirping", async () => {
+    vi.useFakeTimers();
+    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
+    await flushMicrotasks();
+    const on = `S ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS} ${DEFAULT_BRIGHTNESS}\n`;
+    expect(await harness.callTestRpc("all_on")).toMatchObject({ ok: true });
+    expect(harness.sentLines.at(-1)).toBe(on);
+    harness.advanceClock(TEST_HOLD_MS - 1);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe(on);
+    harness.advanceClock(1);
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS}\n`);
+    expect(harness.sentLines.some(line => line.startsWith("C "))).toBe(false);
+    await dispose();
+  });
+
   it.each([
     [30 * 60_000 - 1, "completed", false],
     [30 * 60_000, "completed", true],

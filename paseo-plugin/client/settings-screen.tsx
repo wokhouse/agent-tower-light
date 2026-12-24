@@ -1,7 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { BRIGHTNESS_PRESETS } from "../shared/constants";
 import {
@@ -11,6 +11,7 @@ import {
   type TowerSettingsValues,
   type TowerTestAction,
 } from "../shared/contracts";
+import { MILESTONE_OPTIONS, type MilestoneTuneId } from "../shared/milestones";
 import { useTowerStatusView } from "./status-query";
 
 const UI = {
@@ -131,9 +132,17 @@ const TEST_ACTIONS: readonly { readonly action: TowerTestAction; readonly label:
   { action: "working", label: "Blue (Working)" },
   { action: "chirp_blocked", label: "Blocked Chirp" },
   { action: "chirp_finished", label: "Finished Chirp" },
+  { action: "all_on", label: "All On" },
   { action: "off", label: "All Off" },
   { action: "sync", label: "Sync Live" },
 ];
+
+function tuneActionError(result: { error: unknown; data?: { ok: boolean; message: string } }): string | null {
+  if (result.error != null) {
+    return result.error instanceof Error ? result.error.message : String(result.error);
+  }
+  return result.data?.ok === false ? result.data.message : null;
+}
 
 export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(towerSettings);
@@ -147,9 +156,44 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   });
 
+  const previewMutation = useMutation({
+    mutationFn: (tune: MilestoneTuneId) => runTest({ action: "preview_tune", tune }),
+  });
+  const stopMutation = useMutation({
+    mutationFn: () => runTest({ action: "stop_preview" }),
+  });
+
   const values: TowerSettingsValues =
     settings.status === "ready" ? settings.values : DEFAULT_TOWER_SETTINGS;
   const revision = settings.status === "ready" ? settings.revision : null;
+  const controlsDisabled = settings.status !== "ready" || settings.saving;
+  const tuneChoicesDisabled = controlsDisabled || previewMutation.isPending || stopMutation.isPending;
+  const canPreview = settings.status === "ready" && values.enabled && values.soundEnabled;
+  const previewRequest = useRef({ id: 0, canPreview });
+  previewRequest.current.canPreview = canPreview;
+
+  const startPreview = (tune: MilestoneTuneId): void => {
+    stopMutation.reset();
+    previewMutation.mutate(tune);
+  };
+
+  const selectMilestoneTune = async (tune: MilestoneTuneId): Promise<void> => {
+    if (tuneChoicesDisabled || revision === null || tune === values.milestoneTune) {
+      return;
+    }
+    const requestId = ++previewRequest.current.id;
+    const saved = await settings.save({ ...values, milestoneTune: tune }, revision);
+    if (
+      saved && canPreview && previewRequest.current.canPreview && previewRequest.current.id === requestId
+    ) {
+      startPreview(tune);
+    }
+  };
+
+  const stopPreview = (): void => {
+    previewRequest.current.id++;
+    stopMutation.mutate();
+  };
 
   const updateSettings = (patch: Partial<TowerSettingsValues>): void => {
     if (revision === null) {
@@ -254,7 +298,12 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   ] as const;
 
-  const controlsDisabled = settings.status !== "ready" || settings.saving;
+  const previewDisabled = tuneChoicesDisabled || !canPreview;
+  const stopDisabled = stopMutation.isPending;
+  const previewError = tuneActionError(previewMutation);
+  const stoppedPreview =
+    previewError === "Preview interrupted" && (stopMutation.isPending || stopMutation.data?.ok);
+  const previewErrorMessage = tuneActionError(stopMutation) ?? (stoppedPreview ? null : previewError);
   const testErrorMessage =
     testMutation.error instanceof Error ? testMutation.error.message : null;
 
@@ -326,6 +375,48 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         onToggle={() => updateSettings({ chirpOnFinished: !values.chirpOnFinished })}
         colors={theme.colors}
       />
+
+      <View style={styles.card}>
+        <Text style={styles.heading}>Milestone Tune</Text>
+        <View accessibilityRole="radiogroup" accessibilityLabel="Milestone Tune" style={styles.row}>
+          {MILESTONE_OPTIONS.map(({ id, label }) => {
+            const active = values.milestoneTune === id;
+            return (
+              <Pressable
+                key={id}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: active, disabled: tuneChoicesDisabled }}
+                disabled={tuneChoicesDisabled}
+                onPress={() => {
+                  void selectMilestoneTune(id);
+                }}
+                style={styles.chip(active)}
+              >
+                <Text style={styles.chipText(active)}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <View style={styles.row}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={previewDisabled}
+            onPress={() => startPreview(values.milestoneTune)}
+            style={[styles.chip(false), previewDisabled && { opacity: UI.disabledOpacity }]}
+          >
+            <Text style={styles.chipText(false)}>Preview</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={stopDisabled}
+            onPress={stopPreview}
+            style={[styles.chip(false), stopDisabled && { opacity: UI.disabledOpacity }]}
+          >
+            <Text style={styles.chipText(false)}>Stop Preview</Text>
+          </Pressable>
+        </View>
+        {previewErrorMessage ? <Text style={styles.errorText}>{previewErrorMessage}</Text> : null}
+      </View>
 
       <ToggleRow
         label="Include Remote Hosts"
