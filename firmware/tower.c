@@ -2,6 +2,11 @@
 #include "system.h"
 #include <string.h>
 
+/* No IRQ except Timer2 is enabled; USB stays polled in the foreground. */
+#define CHIME_LOCK() (ET2 ? (ET2 = 0, 1) : 0)
+#define CHIME_UNLOCK(was_enabled) (ET2 = (was_enabled))
+#include "chime.h"
+
 #if F_CPU != 16000000UL
 #error "Tower firmware timing requires 16 MHz F_CPU"
 #endif
@@ -137,6 +142,8 @@ static void delay_ms_usb(uint16_t ms) {
 }
 
 static void send_frame(void) {
+  /* A Timer2 ISR inside the bit-banged frame would corrupt the LEDs. */
+  uint8_t enabled = CHIME_LOCK();
   __asm
   mov dptr,#_frame
   mov r5,#12
@@ -161,11 +168,50 @@ static void send_frame(void) {
   djnz r6,00002$
   djnz r5,00001$
   __endasm;
+  CHIME_UNLOCK(enabled);
+}
+
+static void stop_pwm(void) {
+  PWM_CTRL = bPWM_CLR_ALL;
+  PWM2_ = 0;
 }
 
 static void sound_stop(void) {
+  ET2 = 0;
+  TR2 = 0;
+  TF2 = 0;
+  chime_reset();
+  stop_pwm();
+}
+
+/* Fsys/4 = 4 MHz. Timer2 reloads every 256 clocks, once per four
+ * PWM cycles at Fsys/256 = 62.5 kHz. Only this ISR writes the mix. */
+void chime_sample_tick(void) __interrupt (INT_NO_TMR2) __using (1) {
+  uint8_t duty;
+  TF2 = 0;
+  duty = chime_tick();
+  if (chime_state == 'p') {
+    PWM_DATA2 = duty;
+  } else {
+    ET2 = 0;
+    TR2 = 0;
+    PWM_CTRL = bPWM_CLR_ALL;
+    PWM2_ = 0;
+  }
+}
+
+static void chime_start_pwm(void) {
+  T2CON = 0;
+  RCAP2H = TH2 = 0xff;
+  RCAP2L = TL2 = 0x00;
   PWM_CTRL = bPWM_CLR_ALL;
-  PWM2_ = 0;
+  PWM_CK_SE = 1;
+  PWM_CTRL = 0;
+  PWM_DATA2 = 128;
+  PWM_CTRL = bPWM2_OUT_EN;
+  ET2 = 1;
+  TR2 = 1;
+  EA = 1;
 }
 
 static void rail_off(void) {
@@ -232,8 +278,7 @@ static void beep(uint16_t hz, uint16_t ms) {
   uint8_t div;
   if (hz < TONE_MIN_HZ || hz > TONE_MAX_HZ || ms < TONE_MIN_MS || ms > TONE_MAX_MS) return;
   div = (uint8_t)((PWM_CLOCK_DIV_BASE + hz / 2) / hz);
-  PWM_CTRL = bPWM_CLR_ALL;
-  PWM2_ = 0;
+  sound_stop();
   PWM_CK_SE = div;
   PWM_CTRL = 0;
   PWM_DATA2 = PWM_HALF_DUTY;
@@ -330,11 +375,32 @@ static void enter_bootloader(void) {
   ((void (*)(void))WCH_BOOTLOADER_ADDR)();
 }
 
+static void handle_chime(void) {
+  uint8_t result = chime_command(line_buf);
+  char op = line_buf[2] ? line_buf[2] : '?';
+  uint8_t queued = chime_queued;
+  char state = chime_state;
+  if (result == CHIME_OK && op == 'G') chime_start_pwm();
+  if (result == CHIME_OK && op == 'S') sound_stop();
+  CDC_print(result == CHIME_OK ? "OK X " : "ERR X ");
+  CDC_write(op);
+  CDC_write(' ');
+  if (result == CHIME_OK) {
+    if (queued >= 10) CDC_write('1');
+    CDC_write('0' + (queued >= 10 ? queued - 10 : queued));
+    CDC_write(' ');
+    CDC_write(state);
+    CDC_println("");
+  } else if (result == CHIME_FULL) CDC_println("full");
+  else if (result == CHIME_STATE) CDC_println("state");
+  else CDC_println("format");
+}
+
 static void handle_line(void) {
   uint8_t pos;
   uint16_t a, b, c;
 
-  /* Only P writes to EP2 IN so write-only hosts never stall CDC IN. */
+  /* Only explicit P and X requests reply. Legacy write-only hosts stay silent. */
   if (!strcmp(line_buf, "P")) {
     CDC_print("OK P v4 ");
     put_hex(USB_ENUM_OK ? 1 : 0);
@@ -344,7 +410,11 @@ static void handle_line(void) {
     put_hex(USB_INT_FG);
     CDC_write(' ');
     put_hex(host_connected);
-    CDC_println("");
+    CDC_println(CHIME_PING_SUFFIX);
+    return;
+  }
+  if (line_buf[0] == 'X' && line_buf[1] == ' ') {
+    handle_chime();
     return;
   }
   if (!strcmp(line_buf, "K")) {
@@ -483,6 +553,7 @@ void main(void) {
 
   memset(frame, 0, sizeof(frame));
   USB_init();
+  IE_USB = 0;
   boot_sweep();
   start_t1_1ms();
 

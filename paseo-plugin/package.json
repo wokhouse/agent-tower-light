@@ -10,6 +10,7 @@
     "index.server.ts",
     "client/",
     "server/",
+    "!server/milestone-score.test.js",
     "shared/"
   ],
   "scripts": {

@@ -1,0 +1,234 @@
+[
+  {
+    "name": "Success",
+    "tracks": [
+      {
+        "duration_ms": 359,
+        "notes_actual_hz_ms": [[1041.67, 35], [1329.79, 35], [1562.5, 35], [2083.33, 230]],
+        "reference": true,
+        "audio": "success-current.wav",
+        "title": "Current success"
+      },
+      {
+        "duration_ms": 346,
+        "score_ms_and_voices": [[48, "C6"], [46, "E6"], [60, "G6"], [192, "C7 G6 E6"]],
+        "audio": "success-rise.wav",
+        "title": "Rise"
+      },
+      {
+        "duration_ms": 397,
+        "score_ms_and_voices": [[93, "E6"], [79, "G6 C6"], [225, "C6 E6 G5"]],
+        "audio": "success-bloom.wav",
+        "title": "Bloom"
+      },
+      {
+        "duration_ms": 346,
+        "score_ms_and_voices": [[72, "D6"], [68, "G6"], [206, "G6 B5 D6"]],
+        "audio": "success-spark.wav",
+        "title": "Spark"
+      },
+      {
+        "title": "Glint",
+        "audio": "success-glint.wav",
+        "duration_ms": 338,
+        "score_ms_and_voices": [[70, "E6"], [60, "G6"], [208, "B6 E6 Ab6"]]
+      },
+      {
+        "title": "Skip",
+        "audio": "success-skip.wav",
+        "duration_ms": 338,
+        "score_ms_and_voices": [[57, "G6"], [22, ""], [59, "B6"], [200, "D7 G6 B6"]]
+      },
+      {
+        "title": "Doorbell",
+        "audio": "success-doorbell.wav",
+        "duration_ms": 309,
+        "score_ms_and_voices": [[87, "E7"], [222, "C#7 A6 E6"]]
+      },
+      {
+        "title": "Fanfare",
+        "audio": "success-fanfare.wav",
+        "duration_ms": 390,
+        "score_ms_and_voices": [[55, "C6"], [56, "C6"], [68, "G6"], [211, "C7 G6"]]
+      }
+    ]
+  },
+  {
+    "name": "Failure / blocked",
+    "tracks": [
+      {
+        "duration_ms": 449,
+        "notes_actual_hz_ms": [[1329.79, 55], [1562.5, 55], [1488.1, 55], [1736.11, 230]],
+        "reference": true,
+        "audio": "failure-current.wav",
+        "title": "Current blocked"
+      },
+      {
+        "duration_ms": 382,
+        "score_ms_and_voices": [[65, "A6"], [65, "F#6"], [60, "E6"], [192, "D6 F5 A5"]],
+        "audio": "failure-drop.wav",
+        "title": "Drop"
+      },
+      {
+        "duration_ms": 401,
+        "score_ms_and_voices": [[60, "E6"], [62, "G6"], [65, "F#6"], [214, "A6 Eb6"]],
+        "audio": "failure-question.wav",
+        "title": "Question"
+      },
+      {
+        "duration_ms": 352,
+        "score_ms_and_voices": [[84, "G6"], [78, "Eb6"], [190, "C6 G5 Eb5"]],
+        "audio": "failure-minor.wav",
+        "title": "Minor fall"
+      },
+      {
+        "title": "Knock",
+        "audio": "failure-knock.wav",
+        "duration_ms": 368,
+        "score_ms_and_voices": [[61, "F6"], [28, ""], [66, "F6"], [213, "B6 F6"]]
+      },
+      {
+        "title": "Detour",
+        "audio": "failure-detour.wav",
+        "duration_ms": 409,
+        "score_ms_and_voices": [[77, "G6"], [62, "Ab6"], [72, "E6"], [198, "F6 D6"]]
+      },
+      {
+        "title": "Sigh",
+        "audio": "failure-sigh.wav",
+        "duration_ms": 392,
+        "score_ms_and_voices": [[94, "F6 A5"], [77, "E6"], [221, "Eb6 G5 C6"]]
+      },
+      {
+        "title": "Stumble",
+        "audio": "failure-stumble.wav",
+        "duration_ms": 405,
+        "score_ms_and_voices": [[63, "D6"], [65, "Ab6"], [38, ""], [67, "F6"], [172, "B5 F6"]]
+      }
+    ]
+  },
+  {
+    "name": "Milestones",
+    "tracks": [
+      {
+        "title": "Beaujoyeulx (attrib.) · Amaryllis (extended)",
+        "audio": "amaryllis-extended.wav",
+        "duration_ms": 11738,
+        "source": "https://s9.imslp.org/files/imglnks/usimg/e/e0/IMSLP924622-PMLP465431-GhyLouisDitson.pdf",
+        "source_edition": "Air du Roi Louis XIII (Amaryllis), transcribed for piano by Henry Ghys (Boston: Oliver Ditson & Co., 1872), IMSLP #924622, PDF p. 2, systems 3–4.",
+        "attribution_source": "https://www.loc.gov/item/2023788354",
+        "seconds_per_unit": 0.177,
+        "score_units_and_voices": [
+          [2, "F5"], [2, "G5"], [2, "F5"], [2, "Bb5"], [2, "F5"], [2, "G5"],
+          [4, "F5"], [2, "G5"], [2, "G5"], [2, "F5"], [2, "G5"], [1, "F5"],
+          [1, "Eb5"], [1, "D5"], [1, "C5"], [2, "D5"], [1, "Bb4"], [1, ""],
+          [2, "F5"], [2, "G5"], [2, "F5"], [2, "Bb5"], [2, "F5"], [2, "G5"],
+          [4, "F5"], [2, "G5"], [2, "G5"], [2, "F5"], [2, "G5"], [1, "F5"],
+          [1, "Eb5"], [1, "D5"], [1, "C5"], [3, "Bb4 F5"], [1, ""]
+        ],
+        "arrangement": "The flowing second half of Section A of the Henry Ghys piano setting, in its original order. The staccato opening is omitted. Transposed from E major to B-flat for the tower, with the closing chord reduced to its tonic and fifth. Melody attributed to Balthazar de Beaujoyeulx; authorship is uncertain.",
+        "excerpt": {"source_bars": "Section A (second half)", "meter": "4/4", "units_per_bar": 8, "bar_units": [4, 8, 8, 8, 8, 8, 8, 8, 4]}
+      },
+      {
+        "title": "Schubert · Die Forelle (extended)",
+        "audio": "schubert-die-forelle-extended.wav",
+        "duration_ms": 18230,
+        "source": "https://www.digitale-sammlungen.de/en/view/bsb00044999?page=145",
+        "source_edition": "Franz Schubert’s Werke, Serie XX, Band 5: Lieder und Gesänge, ed. Eusebius Mandyczewski (Leipzig: Breitkopf & Härtel, 1895), No. 327d, D. 550, Op. 32, fourth version, pp. 141–143, plate F.S. 673. Bayerische Staatsbibliothek, bsb00044999; excerpt on pp. 141–142 (images 145–146).",
+        "seconds_per_unit": 0.11,
+        "score_units_and_voices": [
+          [2, "E5"],
+          [2, "A5"], [2, "A5"], [2, "C#6"], [2, "C#6"],
+          [4, "A5"], [2, "E5"], [1, ""], [1, "E5"],
+          [3, "E5"], [1, "E5"], [1, "B5"], [1, "A5"], [1, "G#5"], [1, "F#5"],
+          [4, "E5"], [2, ""], [2, "E5"],
+          [3, "A5"], [1, "A5"], [2, "C#6"], [2, "C#6"],
+          [4, "A5"], [2, "E5"], [2, "A5"],
+          [2, "G#5"], [1, "F#5"], [1, "G#5"], [2, "A5"], [2, "D#5"],
+          [4, "E5"], [2, ""], [2, "E5"],
+          [2, "G#5"], [2, "G#5"], [1, "A5"], [1, "G#5"], [1, "F#5"], [1, "G#5"],
+          [4, "A5"], [2, "E5"], [2, "A5"],
+          [2, "G#5"], [2, "G#5"], [1, "G#5"], [1, "D6"], [1, "B5"], [1, "G#5"],
+          [6, "A5"], [2, "A5"],
+          [2, "F#5"], [2, "F#5"], [2, "F#5"], [2, "A5"],
+          [4, "A5"], [2, "E5"], [2, "E5"],
+          [3, "E5"], [1, "E5"], [2, "B5"], [2, "G#5"],
+          [6, "A5"], [2, "A5"],
+          [1, "G#5"], [1, "F#5"], [2, "F#5"], [1, "F#5"], [1, "A5"], [1, "G#5"], [1, "B5"],
+          [4, "A5"], [2, "E5"], [2, "E5"],
+          [3, "E5"], [1, "E5"], [2, "B5"], [2, "G#5"],
+          [4, "A5"], [4, ""]
+        ],
+        "arrangement": "First stanza of the written voice part, from its opening pickup through the second Bächlein zu cadence and its quarter rest. No piano postlude or stanza repeat. Transposed from D-flat major to A major to fit the tower’s upper register, with written rests and separate attacks retained.",
+        "excerpt": {"source_bars": "Opening pickup and bars 1–20", "meter": "2/4", "units_per_bar": 8, "bar_units": [2, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8]}
+      },
+      {
+        "title": "Mozart · Piece in F, K. 33b (extended)",
+        "audio": "mozart-piece-in-f-k33b-extended.wav",
+        "duration_ms": 10970,
+        "source": "https://doi.org/10.7891/e-manuscripta-45083",
+        "source_edition": "Klavierstück in F KV 33B, autograph (Zürich, October 1766), Zentralbibliothek Zürich, Ms Z XI 101, canvas [4] (PDF p. 5).",
+        "source_license": "Public Domain Mark 1.0",
+        "seconds_per_unit": 0.11,
+        "score_units_and_voices": [
+          [2, "C6"], [2, "C6"], [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"],
+          [2, "C6"], [4, "A5"], [2, "F5"], [2, "C6"], [2, "C6"], [1, "C6"],
+          [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [4, "A5"], [2, "F5"],
+          [2, "D6"], [2, "D6"], [1, "D6"], [1, "C6"], [1, "Bb5"], [1, "C6"],
+          [2, "D6"], [2, "Bb5"], [2, "G5"], [2, "D6"], [2, "C6"], [2, "C6"],
+          [1, "C6"], [1, "Bb5"], [1, "A5"], [1, "Bb5"], [2, "C6"], [2, "A5"],
+          [2, "F5"], [2, "C6"], [2, "Bb5"], [2, "Bb5"], [1, "Bb5"], [1, "A5"],
+          [1, "G5"], [1, "A5"], [2, "Bb5"], [2, "G5"], [2, "E5"], [2, "Bb5"],
+          [2, "A5"], [1, "G5"], [1, "F5"], [2, "G5"], [1, "F5"], [1, "E5"],
+          [4, "F5"], [4, "F5 C5"]
+        ],
+        "arrangement": "Opening right-hand theme through the first repeat sign, once through. Grace notes omitted. The closing C5 is a tower voicing, not in the autograph; the written bass F is omitted.",
+        "excerpt": {"source_bars": "1–12", "meter": "2/4", "units_per_bar": 8, "bar_units": [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8]}
+      },
+      {
+        "title": "Mozart · March in C, K. 408 No. 1 (extended)",
+        "audio": "mozart-march-in-c-k408-1-extended.wav",
+        "duration_ms": 15770,
+        "source": "https://s9.imslp.org/files/imglnks/usimg/0/08/IMSLP78949-PMLP55008-Mozart_Werke_Breitkopf_Serie_10_KV408.pdf",
+        "source_edition": "Mozarts Werke, Serie X: Märsche und kleinere Stücke für Orchester, ed. Gustav Nottebohm (Leipzig: Breitkopf & Härtel, 1881), No. 9, 3 Märsche, K. 408/1 (K. 383e), p. 2 (28), plate W.A.M. 408. IMSLP #78949, PDF p. 1.",
+        "seconds_per_unit": 0.128,
+        "score_units_and_voices": [
+          [8, "C5"], [6, "C5"], [2, "C5"],
+          [4, "C5"], [4, "E5"], [4, "G5"], [4, ""],
+          [3, "G5"], [1, "A5"], [3, "F5"], [1, "G5"], [3, "E5"], [1, "F5"], [3, "D5"], [1, "E5"],
+          [4, "C5"], [4, "E5"], [4, "G5"], [4, ""],
+          [3, "G5"], [1, "A5"], [3, "F5"], [1, "G5"], [3, "E5"], [1, "F5"], [3, "D5"], [1, "E5"],
+          [4, "C5"], [3, "C6"], [1, "C6"], [4, "C6"], [2, "C6"], [1, "B5"], [1, "A5"],
+          [4, "G5"], [3, "C6"], [1, "C6"], [4, "C6"], [2, "C6"], [1, "B5"], [1, "A5"],
+          [4, "G5"], [4, ""]
+        ],
+        "arrangement": "Opening Maestoso: upper oboe line in bars 1–5, then first violin from bar 6 through the quarter rest in bar 8. Written register and counted rhythms; unmeasured violin grace notes omitted.",
+        "excerpt": {"source_bars": "1–8 (through the first rest)", "meter": "2/2", "units_per_bar": 16, "bar_units": [16, 16, 16, 16, 16, 16, 16, 8]}
+      },
+      {
+        "title": "Mendelssohn · String Symphony No. 2: I. Allegro (extended)",
+        "audio": "mendelssohn-string-symphony-2-allegro-extended.wav",
+        "duration_ms": 13338,
+        "source": "https://www.deutsche-digitale-bibliothek.de/item/OV6OGF3AGPNVKW3PP7WBWICCEHH6GVU5",
+        "source_edition": "Sinfonia II, autograph (1821), Staatsbibliothek zu Berlin, Mus.ms.autogr. Mendelssohn Bartholdy, F. 3 (5), p. 131 (scan 135); Public Domain Mark 1.0.",
+        "seconds_per_unit": 0.101,
+        "score_units_and_voices": [
+          [6, "D5"], [1, "F#5"], [1, "A5"], [2, "D5"], [1, "F#5"], [1, "A5"],
+          [2, "D5"], [1, "F#5"], [1, "A5"], [2, "D5"], [1, "E5"], [1, "F#5"],
+          [1, "G5"], [1, "A5"], [1, "B5"], [1, "C#6"], [2, "D6"], [2, "A5"],
+          [2, "F#5"], [2, "D5"], [2, "B5"], [2, "G5"], [2, "E5"], [2, "B4"],
+          [2, "G6"], [2, "E6"], [2, "C#6"], [2, "G5"], [4, "C#7"], [4, "D7"],
+          [2, "A6"], [1, "F#6"], [1, "D6"], [2, "D7"], [2, "C#7"], [2, "B6"],
+          [2, "B6"], [4, "E7"], [2, "D7"], [1, "A5"], [1, "F#5"], [2, "D6"],
+          [2, "C#6"], [2, "B5"], [1, "C#6"], [1, "D6"], [6, "E6"], [2, "C#6"],
+          [6, "F#6"], [1, "D6"], [1, "E6"], [5, "G6"], [1, "F#6"], [1, "E6"],
+          [1, "D6"], [1, "C#6"], [1, "B5"], [1, "A5"], [1, "G5"], [1, "F#5"],
+          [1, "A5"], [1, "G5"], [1, "F#5"], [1, "G5"], [1, "B5"], [1, "A5"],
+          [1, "G5"], [4, "A5"], [4, ""]
+        ],
+        "arrangement": "Opening first-violin burst through the written rest in bar 8. Melody alone, one octave up in the catalog; tied notes stay joined.",
+        "excerpt": {"source_bars": "1–8", "meter": "4/4", "units_per_bar": 16, "bar_units": [16, 16, 16, 16, 16, 16, 16, 16]}
+      }
+    ]
+  }
+]

@@ -38,7 +38,7 @@ Once flashed, you can enter the WCH bootloader without holding `S1` by sending `
 The board enumerates as USB CDC ACM (`VID 0xFFFF`, `PID 0x0126`, product `Agent Tower Light`). Send newline-delimited ASCII commands at 115200 baud:
 
 ```text
-P                  Reply with OK P v4 <enum> <mis> <fg> <host>
+P                  Reply with OK P v4 <enum> <mis> <fg> <host> [X1 [H5300] [V1]]
 S <r> <g> <b>      Set red (top), green (middle), blue (bottom) levels 0-63
 O                  Turn off all pixels and stop audio
 L [level]          Enter soft white lamp mode (level 1-63, default 24)
@@ -48,6 +48,8 @@ C B                Play the blocked chime
 T <hz> <ms>        Play a square wave (400-5000 Hz, 10-1000 ms)
 BOOT               Detach USB and jump to the WCH ISP bootloader
 ```
+
+For experimental `X1` chord playback, see the [USB player and protocol](tower-chimes-web/README.md).
 
 ## Integrations
 
