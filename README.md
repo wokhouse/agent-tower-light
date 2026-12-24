@@ -2,7 +2,7 @@
 
 A USB-C desk status tower for AI coding agents. The board uses a WCH CH552G microcontroller, three SKC6812RGBW LEDs, and a Murata PKLCS1212E4001-R1 piezo sounder (`pcb/`). Any agent, editor, or script can drive the board over its plain-text USB serial protocol. This repo ships a native Paseo plugin (`paseo-plugin/`) today, and contributions for other agents and platforms are welcome.
 
-If you want to buy a PCB, email me at [hello@fungj.net](mailto:hello@fungj.net) (local pickup in San Francisco only, very ad hoc).
+If you want to buy a PCB, email me at [hello@fungj.net](mailto:hello@fungj.net) (local pickup in San Francisco only).
 
 ## How it works
 
