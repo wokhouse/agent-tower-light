@@ -10,12 +10,15 @@
 #define CHIME_MAX_HZ 5300
 #define CHIME_STRINGIFY_VALUE(value) #value
 #define CHIME_STRINGIFY(value) CHIME_STRINGIFY_VALUE(value)
-#define CHIME_PING_SUFFIX " X1 H" CHIME_STRINGIFY(CHIME_MAX_HZ) " V1"
+#define CHIME_PING_SUFFIX " X1 H" CHIME_STRINGIFY(CHIME_MAX_HZ) " V1 Q1 D1 M1"
 #define CHIME_MAX_MS 4000u
 #define CHIME_FULL_GAIN 128u
+#define TONE_MIN_HZ 400u
+#define TONE_MAX_HZ 5000u
+#define PWM_CLOCK_DIV_BASE 62500UL
 /* At fs/4 the square lead's folded third harmonic reaches the fundamental.
  * Above it, use a sine to suppress that harmonic below the melody. */
-#define CHIME_SINE_CHORD_STEP 0x4000u
+#define CHIME_SINE_STEP 0x4000u
 
 #ifdef __SDCC
 #define CHIME_RAM __data
@@ -32,15 +35,15 @@ enum { CHIME_OK, CHIME_BAD, CHIME_STATE, CHIME_FULL };
 typedef struct {
   uint16_t samples;
   uint16_t lead, harmony, accent;
-  uint8_t gain;
+  uint8_t drive;  /* hardware divider in D, otherwise square swing or sine gain */
 } chime_event;
 
 static CHIME_QUEUE_RAM chime_event chime_queue[CHIME_QUEUE];
 static CHIME_RAM volatile uint8_t chime_state = 'i'; /* idle, load, play, done, underrun, expired */
 static CHIME_RAM volatile uint8_t chime_queued;
-static CHIME_RAM uint8_t chime_head, chime_tail, chime_sealed;
+static CHIME_RAM uint8_t chime_head, chime_tail, chime_sealed, chime_mode;
 static CHIME_RAM uint16_t chime_lease, chime_left;
-static CHIME_RAM uint8_t chime_age, lead_swing, lead_gain;
+static CHIME_RAM uint8_t chime_age, lead_square, lead_drive, chime_direct;
 #ifdef __SDCC
 static CHIME_RAM uint8_t lead_sample;
 #endif
@@ -50,19 +53,17 @@ static CHIME_RAM uint16_t lead_phase, harmony_phase, accent_phase;
 /* Called under the Timer2 lock, or after disabling the timer. */
 static void chime_reset(void) {
   chime_state = 'i';
-  chime_queued = chime_head = chime_tail = chime_sealed = 0;
+  chime_queued = chime_head = chime_tail = chime_sealed = chime_mode = 0;
+  chime_direct = 0;
   chime_left = 0;
 }
 
-/* Fold the high byte of a phase accumulator into a triangle. Each voice is
- * scaled separately so the first score voice stays in front of the accents. */
-#define CHIME_VOICE(phase, step, shift, center) \
-  if (step) { \
-    phase += step; \
-    wave = (uint8_t)(phase >> 8); \
-    if (wave & 128u) wave ^= 255u; \
-    mix += (wave >> shift) - center; \
-  }
+/* Fold the high byte into a triangle in the range 0–127. */
+#define CHIME_TRIANGLE(phase, step) do { \
+  phase += step; \
+  wave = (uint8_t)(phase >> 8); \
+  if (wave & 128u) wave ^= 255u; \
+} while (0)
 
 /* One period: round(128 + 112*sin(2*pi*i/256)). Keep it in code memory. */
 static const
@@ -106,26 +107,39 @@ static inline uint8_t chime_tick(void) {
   if (!chime_left) {
     event = &chime_queue[chime_head];
     chime_left = event->samples;
+    if (chime_mode == 'D' || (chime_mode == 'M' && !event->lead)) {
+      CHIME_SET_DIRECT(event->drive);
+      chime_direct = 1;
+      chime_head = (chime_head + 1u) & (CHIME_QUEUE - 1u);
+      --chime_queued;
+      --chime_left;
+      return 128;
+    }
+    if (chime_direct) {
+      CHIME_SET_DIRECT(1);
+      chime_direct = 0;
+    }
     lead_step = event->lead;
     harmony_step = event->harmony;
     accent_step = event->accent;
-    lead_gain = event->gain;
-    // Give unused harmony headroom to the melody, staying within ±112 counts.
-    lead_swing = accent_step ? 64 : harmony_step ? 80 : 112;
+    lead_drive = event->drive;
+    lead_square = (chime_mode == 'Q' || harmony_step) && lead_step < CHIME_SINE_STEP;
     chime_age = 0;
     lead_phase = harmony_phase = accent_phase = 0x4000;
     chime_head = (chime_head + 1u) & (CHIME_QUEUE - 1u);
     --chime_queued;
+  } else if (chime_direct) {
+    --chime_left;
+    return 128;
   }
-  /* The ordinary chord lead keeps its square timbre; solo and high chord
-   * leads use a sine. The accompanying triangle voices stay unchanged. */
+  /* Q1 extends the ordinary chord timbre to solos below the same cutoff. */
   if (lead_step) {
     lead_phase += lead_step;
-    if (harmony_step && lead_step < CHIME_SINE_CHORD_STEP) {
-      mix = (uint8_t)((lead_phase & 0x8000u) ? (128u - lead_swing) : (128u + lead_swing));
+    if (lead_square) {
+      mix = (uint8_t)((lead_phase & 0x8000u) ? (128u - lead_drive) : (128u + lead_drive));
     } else {
       mix = lead_sine[(uint8_t)(lead_phase >> 8)];
-      if (lead_gain != CHIME_FULL_GAIN) {
+      if (lead_drive != CHIME_FULL_GAIN) {
         /* Attenuate around the midpoint. Do not call SDCC's shared
          * 16-bit multiply helper from an ISR. */
 #ifdef __SDCC
@@ -133,7 +147,7 @@ static inline uint8_t chime_tick(void) {
         __asm
           push b
           mov a,_lead_sample
-          mov b,_lead_gain
+          mov b,_lead_drive
           mul ab
           add a,#0x40
           xch a,b
@@ -144,19 +158,26 @@ static inline uint8_t chime_tick(void) {
           rlc a
           add a,#0x80
           clr c
-          subb a,_lead_gain
+          subb a,_lead_drive
           mov _lead_sample,a
           pop b
         __endasm;
         mix = lead_sample;
 #else
-        mix = (uint8_t)((((uint16_t)mix * lead_gain + 64u) >> 7) + (128u - lead_gain));
+        mix = (uint8_t)((((uint16_t)mix * lead_drive + 64u) >> 7) + (128u - lead_drive));
 #endif
       }
     }
   }
-  CHIME_VOICE(harmony_phase, harmony_step, 1, 32)
-  CHIME_VOICE(accent_phase, accent_step, 2, 16)
+  if (harmony_step) {
+    CHIME_TRIANGLE(harmony_phase, harmony_step);
+    if (chime_mode == 'M' && !accent_step) mix += wave - 64u;
+    else mix += (wave >> 1) - 32u;
+  }
+  if (accent_step) {
+    CHIME_TRIANGLE(accent_phase, accent_step);
+    mix += (wave >> 2) - 16u;
+  }
   /* Soft steps at both ends: midpoint, 1/4, 1/2, then the capped mix. */
   edge = chime_age;
   if (chime_left <= edge) edge = (uint8_t)(chime_left - 1u);
@@ -167,10 +188,15 @@ static inline uint8_t chime_tick(void) {
   if (edge < 32) return 64 + (mix >> 1);
   return mix;
 }
-#undef CHIME_VOICE
+#undef CHIME_TRIANGLE
 
 static uint16_t chime_phase_step(uint16_t hz) {
   return (uint16_t)(((uint32_t)hz * 65536UL + CHIME_HZ / 2u) / CHIME_HZ);
+}
+
+/* The stock beep and queued direct playback use the same rounded divider. */
+static uint8_t tone_divider(uint16_t hz) {
+  return (uint8_t)((PWM_CLOCK_DIV_BASE + hz / 2u) / hz);
 }
 
 static uint8_t chime_number(const char *s, uint8_t *pos, uint16_t *out) {
@@ -190,7 +216,7 @@ static uint8_t chime_pitch_valid(uint16_t hz) {
 }
 
 static uint8_t chime_add(const char *s) {
-  uint8_t pos = 4, enabled;
+  uint8_t pos = 4, enabled, direct;
   uint16_t ms, a, b, c, gain = CHIME_FULL_GAIN;
   CHIME_QUEUE_RAM chime_event *event;
   if (!chime_number(s, &pos, &ms) || s[pos++] != ' ' ||
@@ -200,6 +226,9 @@ static uint8_t chime_add(const char *s) {
       !ms || ms > CHIME_MAX_MS || !chime_pitch_valid(a) ||
       !chime_pitch_valid(b) || !chime_pitch_valid(c) ||
       (!a && b) || (!b && c) || (b && b == a) || (c && (c == a || c == b))) return CHIME_BAD;
+  if (chime_mode == 'D' && b) return CHIME_BAD;
+  direct = chime_mode == 'D' || (chime_mode == 'M' && !b);
+  if (direct && (s[pos] || (a && (a < TONE_MIN_HZ || a > TONE_MAX_HZ)))) return CHIME_BAD;
   if (s[pos] && (s[pos++] != ' ' || !a || b ||
       !chime_number(s, &pos, &gain) || s[pos] || !gain || gain > CHIME_FULL_GAIN)) return CHIME_BAD;
   if ((chime_state != 'l' && chime_state != 'p') || chime_sealed) return CHIME_STATE;
@@ -209,13 +238,28 @@ static uint8_t chime_add(const char *s) {
    * then briefly lock it to publish; the ISR can consume, but not add slots. */
   event = &chime_queue[chime_tail];
   event->samples = (uint16_t)(((uint32_t)ms * 125u + 4u) / 8u);
-  event->lead = chime_phase_step(a);
-  event->harmony = chime_phase_step(b);
-  event->accent = chime_phase_step(c);
-  /* A 112-count sine at these gains peaks at the same 64/80 counts as
-   * the low square lead. Reserve the rest of the mix for the other voices. */
-  if (b && event->lead >= CHIME_SINE_CHORD_STEP) gain = c ? 73u : 91u;
-  event->gain = (uint8_t)gain;
+  if (direct) {
+    /* In hybrid mode a zero phase step marks a hardware solo or rest. */
+    event->lead = 0;
+    event->drive = a ? tone_divider(a) : 0;
+  } else {
+    event->lead = chime_phase_step(a);
+    event->harmony = chime_phase_step(b);
+    event->accent = chime_phase_step(c);
+    /* Reserve headroom for harmony. Gains 73/91 give the 112-count sine
+     * the same 64/80-count swing as the low square lead. Scale square solos
+     * here so the ISR only does addition and subtraction for them. */
+    if (b) {
+      if (chime_mode == 'M' && !c) {
+        /* Bring the two fundamentals closer in level: 48 counts for the
+         * lead (sine gain 55) plus 64 for the triangle. */
+        gain = event->lead < CHIME_SINE_STEP ? 48u : 55u;
+      } else {
+        gain = event->lead < CHIME_SINE_STEP ? (c ? 64u : 80u) : (c ? 73u : 91u);
+      }
+    } else if (chime_mode == 'Q' && event->lead < CHIME_SINE_STEP) gain = (112u * gain + 64u) >> 7;
+    event->drive = (uint8_t)gain;
+  }
   enabled = CHIME_LOCK();
   if (chime_state != 'l' && chime_state != 'p') {
     CHIME_UNLOCK(enabled);
@@ -235,9 +279,13 @@ static uint8_t chime_command(const char *s) {
   enabled = CHIME_LOCK();
   switch (s[2]) {
     case 'B':
+    case 'Q':
+    case 'D':
+    case 'M':
       if (chime_state == 'p') result = CHIME_STATE;
       else {
         chime_reset();
+        chime_mode = s[2];
         chime_state = 'l';
       }
       break;
@@ -249,6 +297,7 @@ static uint8_t chime_command(const char *s) {
       if (chime_state != 'l' || !chime_queued) result = CHIME_STATE;
       else {
         chime_lease = CHIME_LEASE;
+        chime_direct = chime_mode == 'D' || chime_mode == 'M';
         chime_state = 'p';
       }
       break;

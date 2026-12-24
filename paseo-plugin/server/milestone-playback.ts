@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { MILESTONE_NOTES, type MilestoneNote } from "./milestone-score";
 
 export type MilestoneResult = "played" | "unavailable" | "interrupted";
+export type MilestonePlaybackMode = "direct";
 
 const QUEUE_CAPACITY = 16;
 const EXCHANGE_MS = 175;
@@ -30,6 +31,7 @@ export const playMilestoneScore = async (
   channel: MilestoneChannel,
   signal: AbortSignal,
   notes: readonly MilestoneNote[] = MILESTONE_NOTES,
+  mode?: MilestonePlaybackMode,
 ): Promise<MilestoneResult> => {
   const durationMs = notes.reduce((sum, [ms]) => sum + ms, 0);
   let buffer = "";
@@ -61,10 +63,11 @@ export const playMilestoneScore = async (
 
   const exchange = async (command: string, limit = Infinity, stop = signal) => {
     const op = command[0];
+    const isBegin = op === "B" || op === "Q" || op === "D" || op === "M";
     const sentAt = performance.now();
     const deadline = Math.min(limit, sentAt + EXCHANGE_MS);
     checkDeadline(deadline, stop);
-    if (op === "B") beginSubmitted = true;
+    if (isBegin) beginSubmitted = true;
     // Set this before write: even a thrown write cannot make C F safe now.
     if (op === "G") startSubmitted = true;
     if (op === "G" || op === "K") lastLeaseAttempt = sentAt;
@@ -72,15 +75,15 @@ export const playMilestoneScore = async (
     while (true) {
       const line = await readLine(deadline, stop);
       checkDeadline(deadline, stop);
-      const ok = /^OK X ([BNFGKS]) (\d{1,2}) ([ilpdue])$/.exec(line);
+      const ok = /^OK X ([BQDMNFGKS]) (\d{1,2}) ([ilpdue])$/.exec(line);
       if (ok?.[1] === op && Number(ok[2]) <= QUEUE_CAPACITY) {
         return { count: Number(ok[2]), state: ok[3], sentAt };
       }
-      const refusal = /^ERR X ([BNFGKS]) (format|full|state)$/.exec(line);
+      const refusal = /^ERR X ([BQDMNFGKS]) (format|full|state)$/.exec(line);
       if (refusal?.[1] === op) {
         // `state` can mean someone else owns the queue. Never replace their
         // tune with Stop or a legacy chirp after a rejected Begin.
-        if (op === "B") beginRefused = true;
+        if (isBegin) beginRefused = true;
         throw new Error(`Tower refused X ${op}`);
       }
     }
@@ -92,6 +95,7 @@ export const playMilestoneScore = async (
     probing = true;
     channel.write("P");
     let v1 = false;
+    let beginOp: "B" | "Q" | "D" | "M" = "B";
     while (true) {
       const ping = await readLine(pingUntil, signal);
       checkDeadline(pingUntil, signal);
@@ -101,19 +105,23 @@ export const playMilestoneScore = async (
       const flags = (capabilities[1] ?? "").split(" ");
       if (!flags.includes("X1")) return "unavailable";
       v1 = flags.includes("V1");
+      if (mode === "direct" && flags.includes("D1")) beginOp = "D";
+      else if (mode !== "direct" && flags.includes("M1")) beginOp = "M";
+      else if (flags.includes("Q1")) beginOp = "Q";
       break;
     }
 
-    const begin = await exchange("B");
+    const begin = await exchange(beginOp);
     if (begin.state !== "l" || begin.count !== 0) throw new Error("Tower did not enter loading state");
     ownsQueue = true;
+    const withGain = v1 && beginOp !== "M";
     let index = 0;
     let sealed = false;
     const refill = async (count: number, budget: number, phase: "l" | "p", limit: number) => {
       let sent = 0;
       while (sent < budget && count < QUEUE_CAPACITY && index < notes.length) {
         const row = notes[index];
-        const note = await exchange(`N ${(v1 ? row : row.slice(0, 4)).join(" ")}`, limit);
+        const note = await exchange(`N ${(withGain ? row : row.slice(0, 4)).join(" ")}`, limit);
         if (note.state !== phase || (phase === "l" && note.count !== count + 1)) {
           throw new Error("Unexpected tower queue state during refill");
         }

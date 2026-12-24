@@ -162,14 +162,33 @@ describe("command formatting and USB discovery", () => {
     expect(formatStateCommand({ blocked: false, finished: false, working: false }, 28)).toBe("O\n");
     expect(
       formatStateCommand({ blocked: true, finished: false, working: true }, DEFAULT_BRIGHTNESS),
-    ).toBe(`S ${DEFAULT_BRIGHTNESS} 0 ${DEFAULT_BRIGHTNESS}\n`);
+    ).toBe("S 23 0 28\n");
     expect(clampBrightness(999)).toBe(BRIGHTNESS_RANGE.max);
     expect(clampBrightness(0)).toBe(BRIGHTNESS_RANGE.min);
     expect(formatChirpCommand("blocked")).toBe("C B\n");
     expect(formatChirpCommand("finished")).toBe("C F\n");
     expect(formatLampCommand(DEFAULT_BRIGHTNESS)).toBe("L 28\n");
-    expect(formatLampCommand(999)).toBe(`L ${BRIGHTNESS_RANGE.max}\n`);
+    expect(formatLampCommand(999)).toBe("L 63\n");
     expect(formatLampCommand(1)).toBe(`L ${BRIGHTNESS_RANGE.min}\n`);
+  });
+
+  it.each([
+    [4, "3 1 4"],
+    [12, "10 4 12"],
+    [28, "23 9 28"],
+    [52, "43 17 52"],
+    [128, "105 42 128"],
+  ])("balances all three colors at brightness %i in either orientation", (level, rgb) => {
+    const lights = { blocked: true, finished: true, working: true };
+    expect(formatStateCommand(lights, level)).toBe(`S ${rgb}\n`);
+    expect(formatStateCommand(lights, level, true)).toBe(`S ${rgb} 1\n`);
+  });
+
+  it("preserves off channels and clamps high brightness before balancing", () => {
+    const lights = { blocked: true, finished: true, working: false };
+    expect(formatStateCommand(lights, 255)).toBe("S 105 42 0\n");
+    expect(formatStateCommand(lights, 255, true)).toBe("S 105 42 0 1\n");
+    expect(formatStateCommand({ blocked: false, finished: false, working: false }, 128, true)).toBe("O\n");
   });
 
   it("extracts IOCalloutDevice from both AppleUSBACMData and IOUSBHostDevice ioreg output", () => {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { BRIGHTNESS_RANGE, OFF_CHANNEL_LEVEL } from "../shared/constants";
+import { BRIGHTNESS_RANGE, MAX_LAMP_BRIGHTNESS, OFF_CHANNEL_LEVEL } from "../shared/constants";
 import type { TowerCounts, TowerLights, TowerSettingsValues } from "../shared/contracts";
 
 export const WorkspaceEntrySchema = z
@@ -148,15 +148,17 @@ export const computeTowerTransition = (
 export const clampBrightness = (value: number): number =>
   Math.min(BRIGHTNESS_RANGE.max, Math.max(BRIGHTNESS_RANGE.min, Math.round(value)));
 
-export const formatStateCommand = (lights: TowerLights, brightness: number): string => {
+export const formatStateCommand = (lights: TowerLights, brightness: number, invertLedOrder = false): string => {
   if (!lights.blocked && !lights.finished && !lights.working) {
     return "O\n";
   }
   const level = clampBrightness(brightness);
-  const red = lights.blocked ? level : OFF_CHANNEL_LEVEL;
-  const green = lights.finished ? level : OFF_CHANNEL_LEVEL;
+  // Scale from the High balance, based on OPSCO SKC6812RGBW Rev B/1, p. 8.
+  const scale = level / BRIGHTNESS_RANGE.max;
+  const red = lights.blocked ? Math.round(105 * scale) : OFF_CHANNEL_LEVEL;
+  const green = lights.finished ? Math.round(42 * scale) : OFF_CHANNEL_LEVEL;
   const blue = lights.working ? level : OFF_CHANNEL_LEVEL;
-  return `S ${red} ${green} ${blue}\n`;
+  return `S ${red} ${green} ${blue}${invertLedOrder ? " 1" : ""}\n`;
 };
 
 export const formatChirpCommand = (kind: Exclude<TowerChirpKind, null>): string =>
@@ -167,7 +169,7 @@ export const formatChirpCommand = (kind: Exclude<TowerChirpKind, null>): string 
  * `S`/`O`, so resuming mirroring needs no extra command beyond a state re-render.
  */
 export const formatLampCommand = (brightness: number): string =>
-  `L ${clampBrightness(brightness)}\n`;
+  `L ${Math.min(clampBrightness(brightness), MAX_LAMP_BRIGHTNESS)}\n`;
 
 export const lightsEqual = (left: TowerLights | null, right: TowerLights): boolean =>
   left !== null &&

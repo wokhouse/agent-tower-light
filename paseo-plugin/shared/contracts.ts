@@ -7,14 +7,23 @@ import {
   SETTINGS_VERSION,
 } from "./constants";
 import { DEFAULT_MILESTONE_TUNE, MILESTONE_TUNE_IDS } from "./milestones";
+import {
+  BLOCKED_CHIME_IDS, DEFAULT_MILESTONE_MINUTES, MAX_MILESTONE_MINUTES, MIN_MILESTONE_MINUTES, SUCCESS_CHIME_IDS,
+} from "./chimes";
 
 export const MilestoneTuneSchema = z.enum(MILESTONE_TUNE_IDS);
+export const SuccessChimeSchema = z.enum(SUCCESS_CHIME_IDS);
+export const BlockedChimeSchema = z.enum(BLOCKED_CHIME_IDS);
 
 export const TowerSettingsSchema = z.object({
   enabled: z.boolean().default(true),
   soundEnabled: z.boolean().default(true),
   chirpOnBlocked: z.boolean().default(true),
   chirpOnFinished: z.boolean().default(true),
+  successChime: SuccessChimeSchema.default("stock"),
+  blockedChime: BlockedChimeSchema.default("stock"),
+  milestoneEnabled: z.boolean().default(true),
+  milestoneMinutes: z.number().int().min(MIN_MILESTONE_MINUTES).max(MAX_MILESTONE_MINUTES).default(DEFAULT_MILESTONE_MINUTES),
   milestoneTune: MilestoneTuneSchema.default(DEFAULT_MILESTONE_TUNE),
   brightness: z
     .number()
@@ -22,6 +31,7 @@ export const TowerSettingsSchema = z.object({
     .min(BRIGHTNESS_RANGE.min)
     .max(BRIGHTNESS_RANGE.max)
     .default(DEFAULT_BRIGHTNESS),
+  invertLedOrder: z.boolean().default(false),
   includeBackground: z.boolean().default(false),
   includeRemoteHosts: z.boolean().default(true),
 });
@@ -78,6 +88,8 @@ export const TowerTestActionSchema = z.enum([
   "chirp_blocked",
   "chirp_finished",
   "preview_tune",
+  "preview_success",
+  "preview_blocked",
   "stop_preview",
   "off",
   "sync",
@@ -106,6 +118,8 @@ export const towerTestRpc = defineRpc({
   input: z.object({
     action: TowerTestActionSchema,
     tune: MilestoneTuneSchema.optional(),
+    successChime: SuccessChimeSchema.optional(),
+    blockedChime: BlockedChimeSchema.optional(),
   }),
   output: z.object({
     ok: z.boolean(),

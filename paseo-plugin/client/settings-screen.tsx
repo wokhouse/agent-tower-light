@@ -1,8 +1,16 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation } from "@tanstack/react-query";
-import { useMemo, useRef } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { type ReactNode, useMemo, useRef, useState } from "react";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import {
+  BLOCKED_CHIME_OPTIONS,
+  MAX_MILESTONE_MINUTES,
+  MIN_MILESTONE_MINUTES,
+  SUCCESS_CHIME_OPTIONS,
+  type BlockedChimeId,
+  type SuccessChimeId,
+} from "../shared/chimes";
 import { BRIGHTNESS_PRESETS } from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
@@ -31,7 +39,6 @@ const UI = {
   badgePaddingY: 4,
   chipPaddingX: 12,
   chipPaddingY: 8,
-  descriptionMarginTop: 2,
   headingFontSize: 16,
   labelFontSize: 14,
   bodyFontSize: 13,
@@ -40,6 +47,7 @@ const UI = {
   enabledOpacity: 1,
   inactiveBandOpacity: 0.35,
   bandDotSize: 8,
+  thresholdInputWidth: 64,
 } as const;
 
 const BAND_COLORS = {
@@ -50,7 +58,6 @@ const BAND_COLORS = {
 
 interface ToggleRowProps {
   readonly label: string;
-  readonly description: string;
   readonly value: boolean;
   readonly disabled: boolean;
   readonly onToggle: () => void;
@@ -59,7 +66,6 @@ interface ToggleRowProps {
 
 function ToggleRow({
   label,
-  description,
   value,
   disabled,
   onToggle,
@@ -69,6 +75,7 @@ function ToggleRow({
     <Pressable
       accessibilityRole="switch"
       accessibilityLabel={label}
+      accessibilityState={{ checked: value, disabled }}
       disabled={disabled}
       onPress={onToggle}
       style={{
@@ -93,15 +100,6 @@ function ToggleRow({
           }}
         >
           {label}
-        </Text>
-        <Text
-          style={{
-            color: colors.foregroundMuted,
-            fontSize: UI.captionFontSize,
-            marginTop: UI.descriptionMarginTop,
-          }}
-        >
-          {description}
         </Text>
       </View>
       <View
@@ -137,17 +135,26 @@ const TEST_ACTIONS: readonly { readonly action: TowerTestAction; readonly label:
   { action: "sync", label: "Sync Live" },
 ];
 
-function tuneActionError(result: { error: unknown; data?: { ok: boolean; message: string } }): string | null {
+type SoundChoiceField = "milestoneTune" | "successChime" | "blockedChime";
+type SoundPreview =
+  | { action: "preview_tune"; tune: MilestoneTuneId }
+  | { action: "preview_success"; successChime: SuccessChimeId }
+  | { action: "preview_blocked"; blockedChime: BlockedChimeId };
+
+function previewActionError(result: { error: unknown; data?: { ok: boolean; message: string } }): string | null {
   if (result.error != null) {
     return result.error instanceof Error ? result.error.message : String(result.error);
   }
   return result.data?.ok === false ? result.data.message : null;
 }
 
+const parseThreshold = (text: string): number => /^\d+$/.test(text.trim()) ? Number(text) : Number.NaN;
+
 export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(towerSettings);
   const runTest = useRpc(towerTestRpc);
   const { status, unavailableReason, refetch } = useTowerStatusView();
+  const [thresholdDraft, setThresholdDraft] = useState<{ text: string; revision: string } | null>(null);
 
   const testMutation = useMutation({
     mutationFn: (action: TowerTestAction) => runTest({ action }),
@@ -156,50 +163,78 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   });
 
-  const previewMutation = useMutation({
-    mutationFn: (tune: MilestoneTuneId) => runTest({ action: "preview_tune", tune }),
-  });
-  const stopMutation = useMutation({
-    mutationFn: () => runTest({ action: "stop_preview" }),
-  });
-
   const values: TowerSettingsValues =
     settings.status === "ready" ? settings.values : DEFAULT_TOWER_SETTINGS;
   const revision = settings.status === "ready" ? settings.revision : null;
   const controlsDisabled = settings.status !== "ready" || settings.saving;
-  const tuneChoicesDisabled = controlsDisabled || previewMutation.isPending || stopMutation.isPending;
   const canPreview = settings.status === "ready" && values.enabled && values.soundEnabled;
-  const previewRequest = useRef({ id: 0, canPreview });
+  // A second tap can arrive before the disabled controls have rendered.
+  const previewRequest = useRef({ id: 0, canPreview, savingChoice: false, previewing: false, stopping: false });
   previewRequest.current.canPreview = canPreview;
-
-  const startPreview = (tune: MilestoneTuneId): void => {
-    stopMutation.reset();
-    previewMutation.mutate(tune);
+  const soundRequestPending = () => {
+    const { savingChoice, previewing, stopping } = previewRequest.current;
+    return savingChoice || previewing || stopping;
   };
 
-  const selectMilestoneTune = async (tune: MilestoneTuneId): Promise<void> => {
-    if (tuneChoicesDisabled || revision === null || tune === values.milestoneTune) {
+  const previewMutation = useMutation({
+    mutationFn: (preview: SoundPreview) => runTest(preview),
+    onSettled: () => { previewRequest.current.previewing = false; },
+  });
+  const stopMutation = useMutation({
+    mutationFn: () => runTest({ action: "stop_preview" }),
+    onSettled: () => { previewRequest.current.stopping = false; },
+  });
+  const soundChoicesDisabled = controlsDisabled || previewMutation.isPending || stopMutation.isPending;
+
+  const startPreview = (preview: SoundPreview): void => {
+    const request = previewRequest.current;
+    if (!request.canPreview || soundRequestPending()) return;
+    request.previewing = true;
+    stopMutation.reset();
+    previewMutation.mutate(preview);
+  };
+
+  const selectSound = async <Field extends SoundChoiceField>(
+    field: Field,
+    id: TowerSettingsValues[Field],
+    preview: SoundPreview,
+  ): Promise<void> => {
+    if (soundChoicesDisabled || soundRequestPending() || revision === null || id === values[field]) {
       return;
     }
-    const requestId = ++previewRequest.current.id;
-    const saved = await settings.save({ ...values, milestoneTune: tune }, revision);
-    if (
-      saved && canPreview && previewRequest.current.canPreview && previewRequest.current.id === requestId
-    ) {
-      startPreview(tune);
-    }
+    const request = previewRequest.current;
+    const requestId = ++request.id;
+    request.savingChoice = true;
+    const saved = await settings.save({ ...values, [field]: id }, revision);
+    request.savingChoice = false;
+    if (saved && canPreview && request.id === requestId) startPreview(preview);
   };
 
   const stopPreview = (): void => {
-    previewRequest.current.id++;
+    const request = previewRequest.current;
+    if (request.stopping) return;
+    request.id++;
+    request.stopping = true;
     stopMutation.mutate();
   };
 
   const updateSettings = (patch: Partial<TowerSettingsValues>): void => {
-    if (revision === null) {
+    if (controlsDisabled || revision === null) {
       return;
     }
     void settings.save({ ...values, ...patch }, revision);
+  };
+
+  const savedThreshold = String(values.milestoneMinutes);
+  const thresholdText = thresholdDraft?.revision === revision ? thresholdDraft.text : savedThreshold;
+  const minutes = parseThreshold(thresholdText);
+  const validThreshold = minutes >= MIN_MILESTONE_MINUTES && minutes <= MAX_MILESTONE_MINUTES;
+  const thresholdUnchanged = minutes === values.milestoneMinutes;
+  const thresholdSaveDisabled = controlsDisabled || !validThreshold || thresholdUnchanged;
+  const saveThreshold = (): void => {
+    if (thresholdSaveDisabled) return;
+    setThresholdDraft(null);
+    updateSettings({ milestoneMinutes: minutes });
   };
 
   const styles = useMemo(
@@ -211,6 +246,16 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       content: {
         padding: layout.compact ? UI.compactPadding : UI.regularPadding,
         gap: UI.sectionGap,
+      },
+      previewBar: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "flex-end" as const,
+        gap: UI.rowGap,
+        paddingVertical: UI.rowGap,
+        paddingHorizontal: layout.compact ? UI.compactPadding : UI.regularPadding,
+        borderTopWidth: UI.borderWidth,
+        borderColor: theme.colors.border,
       },
       card: {
         padding: UI.cardPadding,
@@ -236,6 +281,13 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       row: {
         flexDirection: "row" as const,
         flexWrap: "wrap" as const,
+        gap: UI.rowGap,
+      },
+      cardHeader: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
         gap: UI.rowGap,
       },
       bandPill: (active: boolean) => ({
@@ -298,17 +350,69 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   ] as const;
 
-  const previewDisabled = tuneChoicesDisabled || !canPreview;
+  const previewDisabled = soundChoicesDisabled || !canPreview;
   const stopDisabled = stopMutation.isPending;
-  const previewError = tuneActionError(previewMutation);
+  const previewError = previewActionError(previewMutation);
   const stoppedPreview =
     previewError === "Preview interrupted" && (stopMutation.isPending || stopMutation.data?.ok);
-  const previewErrorMessage = tuneActionError(stopMutation) ?? (stoppedPreview ? null : previewError);
+  const previewErrorMessage = previewActionError(stopMutation) ?? (stoppedPreview ? null : previewError);
   const testErrorMessage =
     testMutation.error instanceof Error ? testMutation.error.message : null;
 
-  return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+  function renderSoundChoice<Field extends SoundChoiceField>(
+    label: string,
+    field: Field,
+    options: readonly { id: TowerSettingsValues[Field]; label: string }[],
+    toPreview: (id: TowerSettingsValues[Field]) => SoundPreview,
+    details?: ReactNode,
+  ) {
+    const selected = values[field];
+    return (
+      <View style={styles.card}>
+        <View style={styles.cardHeader}>
+          <Text style={styles.heading}>{label}</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Preview ${label}`}
+            disabled={previewDisabled}
+            onPress={() => {
+              if (!previewDisabled) startPreview(toPreview(selected));
+            }}
+            style={[styles.chip(false), previewDisabled && { opacity: UI.disabledOpacity }]}
+          >
+            <Text style={styles.chipText(false)}>Preview</Text>
+          </Pressable>
+        </View>
+        <View accessibilityRole="radiogroup" accessibilityLabel={label} style={styles.row}>
+          {options.map(({ id, label }) => {
+            const active = selected === id;
+            return (
+              <Pressable
+                key={id}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: active, disabled: soundChoicesDisabled }}
+                disabled={soundChoicesDisabled}
+                onPress={() => {
+                  void selectSound(field, id, toPreview(id));
+                }}
+                style={styles.chip(active)}
+              >
+                <Text style={styles.chipText(active)}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {details}
+      </View>
+    );
+  }
+
+  const content = (
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
       <View style={styles.card}>
         <Text style={styles.heading}>Hardware Status</Text>
         <Text
@@ -342,7 +446,6 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <ToggleRow
         label="Tower Light Enabled"
-        description="Mirror Paseo workspace statuses to the USB tower"
         value={values.enabled}
         disabled={controlsDisabled}
         onToggle={() => updateSettings({ enabled: !values.enabled })}
@@ -351,7 +454,6 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <ToggleRow
         label="Piezo Sound"
-        description="Play audio chirps when workspaces change state"
         value={values.soundEnabled}
         disabled={controlsDisabled}
         onToggle={() => updateSettings({ soundEnabled: !values.soundEnabled })}
@@ -360,7 +462,6 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <ToggleRow
         label="Chirp on Blocked"
-        description="Inquisitive 4-note motif when a workspace needs input or fails"
         value={values.chirpOnBlocked}
         disabled={controlsDisabled || !values.soundEnabled}
         onToggle={() => updateSettings({ chirpOnBlocked: !values.chirpOnBlocked })}
@@ -369,58 +470,65 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <ToggleRow
         label="Chirp on Finished"
-        description="Rising 4-note arpeggio when a workspace finishes and needs review"
         value={values.chirpOnFinished}
         disabled={controlsDisabled || !values.soundEnabled}
         onToggle={() => updateSettings({ chirpOnFinished: !values.chirpOnFinished })}
         colors={theme.colors}
       />
 
-      <View style={styles.card}>
-        <Text style={styles.heading}>Milestone Tune</Text>
-        <View accessibilityRole="radiogroup" accessibilityLabel="Milestone Tune" style={styles.row}>
-          {MILESTONE_OPTIONS.map(({ id, label }) => {
-            const active = values.milestoneTune === id;
-            return (
-              <Pressable
-                key={id}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: active, disabled: tuneChoicesDisabled }}
-                disabled={tuneChoicesDisabled}
-                onPress={() => {
-                  void selectMilestoneTune(id);
-                }}
-                style={styles.chip(active)}
-              >
-                <Text style={styles.chipText(active)}>{label}</Text>
-              </Pressable>
-            );
-          })}
-        </View>
-        <View style={styles.row}>
-          <Pressable
-            accessibilityRole="button"
-            disabled={previewDisabled}
-            onPress={() => startPreview(values.milestoneTune)}
-            style={[styles.chip(false), previewDisabled && { opacity: UI.disabledOpacity }]}
-          >
-            <Text style={styles.chipText(false)}>Preview</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            disabled={stopDisabled}
-            onPress={stopPreview}
-            style={[styles.chip(false), stopDisabled && { opacity: UI.disabledOpacity }]}
-          >
-            <Text style={styles.chipText(false)}>Stop Preview</Text>
-          </Pressable>
-        </View>
-        {previewErrorMessage ? <Text style={styles.errorText}>{previewErrorMessage}</Text> : null}
-      </View>
+      <ToggleRow
+        label="Milestone Tunes"
+        value={values.milestoneEnabled}
+        disabled={controlsDisabled}
+        onToggle={() => updateSettings({ milestoneEnabled: !values.milestoneEnabled })}
+        colors={theme.colors}
+      />
+
+      {renderSoundChoice(
+        "Milestone Tune", "milestoneTune", MILESTONE_OPTIONS, (tune) => ({ action: "preview_tune", tune }),
+        <View style={{ gap: UI.rowGap }}>
+          <View style={[styles.row, { alignItems: "center" }]}>
+            <Text style={styles.body}>Threshold (minutes)</Text>
+            <TextInput
+              accessibilityLabel="Threshold (minutes)"
+              inputMode="numeric"
+              editable={!controlsDisabled}
+              value={thresholdText}
+              onChangeText={(text) => {
+                if (revision !== null) setThresholdDraft({ text, revision });
+              }}
+              onBlur={() => {
+                setThresholdDraft(draft => draft && draft.revision === revision &&
+                  parseThreshold(draft.text) === values.milestoneMinutes ? null : draft);
+              }}
+              style={[styles.chip(false), styles.chipText(false), { minWidth: UI.thresholdInputWidth }]}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Save Threshold"
+              disabled={thresholdSaveDisabled}
+              onPress={saveThreshold}
+              style={[styles.chip(false), thresholdSaveDisabled && { opacity: UI.disabledOpacity }]}
+            >
+              <Text style={styles.chipText(false)}>Save</Text>
+            </Pressable>
+          </View>
+          {!validThreshold ? (
+            <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+              Enter a whole number from {MIN_MILESTONE_MINUTES} to {MAX_MILESTONE_MINUTES}.
+            </Text>
+          ) : null}
+        </View>,
+      )}
+      {renderSoundChoice("Success Chime", "successChime", SUCCESS_CHIME_OPTIONS, (successChime) => ({
+        action: "preview_success", successChime,
+      }))}
+      {renderSoundChoice("Blocked Chime", "blockedChime", BLOCKED_CHIME_OPTIONS, (blockedChime) => ({
+        action: "preview_blocked", blockedChime,
+      }))}
 
       <ToggleRow
         label="Include Remote Hosts"
-        description="Mirror sessions running on remote Paseo gateway machines"
         value={values.includeRemoteHosts}
         disabled={controlsDisabled}
         onToggle={() => updateSettings({ includeRemoteHosts: !values.includeRemoteHosts })}
@@ -429,7 +537,6 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <ToggleRow
         label="Include Background Workspaces"
-        description="Count background helper workspaces on the tower"
         value={values.includeBackground}
         disabled={controlsDisabled}
         onToggle={() => updateSettings({ includeBackground: !values.includeBackground })}
@@ -438,12 +545,15 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <View style={styles.card}>
         <Text style={styles.heading}>Brightness</Text>
-        <View style={styles.row}>
+        <View accessibilityRole="radiogroup" accessibilityLabel="Brightness" style={styles.row}>
           {BRIGHTNESS_PRESETS.map((preset) => {
             const active = values.brightness === preset.value;
             return (
               <Pressable
                 key={preset.label}
+                accessibilityRole="radio"
+                accessibilityLabel={preset.label}
+                accessibilityState={{ checked: active, disabled: controlsDisabled }}
                 disabled={controlsDisabled}
                 onPress={() => updateSettings({ brightness: preset.value })}
                 style={styles.chip(active)}
@@ -454,6 +564,14 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           })}
         </View>
       </View>
+
+      <ToggleRow
+        label="Invert LED Order"
+        value={values.invertLedOrder}
+        disabled={controlsDisabled}
+        onToggle={() => updateSettings({ invertLedOrder: !values.invertLedOrder })}
+        colors={theme.colors}
+      />
 
       <View style={styles.card}>
         <Text style={styles.heading}>Hardware Test</Text>
@@ -473,5 +591,26 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         {testErrorMessage ? <Text style={styles.errorText}>{testErrorMessage}</Text> : null}
       </View>
     </ScrollView>
+  );
+
+  return (
+    <View style={styles.container}>
+      {content}
+      <View style={styles.previewBar}>
+        {previewErrorMessage ? (
+          <Text accessibilityLiveRegion="polite" style={[styles.errorText, { flex: 1 }]}>
+            {previewErrorMessage}
+          </Text>
+        ) : null}
+        <Pressable
+          accessibilityRole="button"
+          disabled={stopDisabled}
+          onPress={stopPreview}
+          style={[styles.chip(false), stopDisabled && { opacity: UI.disabledOpacity }]}
+        >
+          <Text style={styles.chipText(false)}>Stop Preview</Text>
+        </Pressable>
+      </View>
+    </View>
   );
 }

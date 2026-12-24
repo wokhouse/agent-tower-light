@@ -100,7 +100,7 @@ test('Mendelssohn cites the 1821 autograph and keeps the written close of bar 8'
   assert.equal(track.source, 'https://www.deutsche-digitale-bibliothek.de/item/OV6OGF3AGPNVKW3PP7WBWICCEHH6GVU5');
   const events = scoreTrack(track);
   assert.equal(events.length, 69);
-  assert.deepEqual(events.slice(-2), [[404, 880, 0, 0], [404, 0, 0, 0]]);
+  assert.deepEqual(events.slice(-2), [[404, 880, 740, 0], [404, 0, 0, 0]]);
 });
 
 test('Amaryllis is restored with a qualified composer credit, and Die Forelle credits Schubert', () => {
@@ -110,14 +110,28 @@ test('Amaryllis is restored with a qualified composer credit, and Die Forelle cr
   assert(tracks.every(track => !/Zojirushi|Samsung/i.test(track.title)));
 });
 
-test('the only harmony hits are the two retained final fifths', () => {
+test('regular success and blocked chimes play one pitch at a time', () => {
+  for (const group of catalog.filter(({ name }) => name !== 'Milestones')) {
+    for (const track of group.tracks) {
+      assert(scoreTrack(track).every(([, , harmony, accent]) => harmony === 0 && accent === 0), track.title);
+    }
+  }
+});
+
+test('each milestone has one harmony voice on its last sounded note only', () => {
   const { tracks } = catalog.find(group => group.name === 'Milestones');
-  const finalFifths = new Map([['amaryllis-extended.wav', 698], ['mozart-piece-in-f-k33b-extended.wav', 523]]);
+  const endings = new Map([
+    ['amaryllis-extended.wav', [531, 466, 698, 0]],
+    ['schubert-die-forelle-extended.wav', [440, 880, 554, 0]],
+    ['mozart-piece-in-f-k33b-extended.wav', [440, 698, 523, 0]],
+    ['mozart-march-in-c-k408-1-extended.wav', [512, 784, 659, 0]],
+    ['mendelssohn-string-symphony-2-allegro-extended.wav', [404, 880, 740, 0]],
+  ]);
+  assert.equal(tracks.length, endings.size);
   for (const track of tracks) {
-    const sounded = scoreTrack(track).filter(([, lead]) => lead !== 0);
-    assert(sounded.slice(0, -1).every(([, , harmony, third]) => harmony === 0 && third === 0), track.title);
-    const [, , harmony, third] = sounded.at(-1);
-    assert.equal(harmony, finalFifths.get(track.audio) ?? 0, track.title);
-    assert.equal(third, 0, track.title);
+    const events = scoreTrack(track);
+    const ending = events.findLastIndex(([, lead]) => lead !== 0);
+    assert.deepEqual(events[ending], endings.get(track.audio), track.title);
+    assert(events.every(([, , harmony, third], index) => index === ending || (!harmony && !third)), track.title);
   }
 });

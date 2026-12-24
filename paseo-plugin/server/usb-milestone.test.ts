@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MILESTONE_DURATION_MS, MILESTONE_NOTES, MILESTONE_SCORES } from "./milestone-score";
+import { BLOCKED_CHIME_SCORES, MILESTONE_DURATION_MS, MILESTONE_NOTES, MILESTONE_SCORES, SUCCESS_CHIME_SCORES } from "./milestone-score";
 import { createTowerTransport, discoverTowerDevice, type TowerTransport } from "./usb";
 import * as tty from "./tower-tty";
 
@@ -82,12 +82,16 @@ class FakeTower {
       }
     } else if (line.startsWith("X ")) {
       const op = line[2];
-      if (this.refuse === op || (op === "B" && this.state === "p")) {
+      const isBegin = op === "B" || op === "Q" || op === "D" || op === "M";
+      if (this.refuse === op || (isBegin && this.state === "p")) {
         if (this.drop !== op) this.reply(`ERR X ${op} state\r\n`);
         return;
       }
       switch (op) {
-        case "B": this.state = "l"; this.waiting = 0; this.sealed = false; break;
+        case "B":
+        case "Q":
+        case "D":
+        case "M": this.state = "l"; this.waiting = 0; this.sealed = false; break;
         case "N":
           if (++this.waiting > 16) throw new Error("queue overflow");
           break;
@@ -105,7 +109,15 @@ class FakeTower {
   }
 }
 
-const makeTower = async (capabilities = " X1 H5300 V1") => {
+const BEGIN_CAPABILITIES = {
+  B: " X1 H5300 V1",
+  Q: " X1 H5300 V1 Q1",
+  D: " X1 H5300 V1 Q1 D1",
+  M: " X1 H5300 V1 Q1 D1 M1",
+};
+const BEGIN_OPS = ["B", "Q", "D", "M"] as const;
+
+const makeTower = async (capabilities = BEGIN_CAPABILITIES.B) => {
   const child = spawn("/usr/bin/python3", ["-u", "-c", PTY]);
   child.stdin.on("error", () => undefined);
   const exited = once(child, "exit");
@@ -128,6 +140,10 @@ const play = (transport: TowerTransport, signal = new AbortController().signal) 
   expect(transport.playMilestone).toBeTypeOf("function");
   return transport.playMilestone!(signal);
 };
+
+const playBegin = (transport: TowerTransport, op: typeof BEGIN_OPS[number]) => op === "D"
+  ? transport.playMilestone!(new AbortController().signal, SUCCESS_CHIME_SCORES.skip, "direct")
+  : play(transport);
 
 const stop = (transport: TowerTransport) => {
   expect(transport.stopMilestone).toBeTypeOf("function");
@@ -165,9 +181,12 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
   });
 
   it.each([
-    [" X1 H5300 V1", true],
-    [" X1", false],
-  ])("streams the approved catalog with capabilities%s alongside status traffic", async (caps, v1) => {
+    [BEGIN_CAPABILITIES.M, false, "X M"],
+    [BEGIN_CAPABILITIES.D, true, "X Q"],
+    [BEGIN_CAPABILITIES.Q, true, "X Q"],
+    [BEGIN_CAPABILITIES.B, true, "X B"],
+    [" X1", false, "X B"],
+  ])("streams the approved catalog with capabilities%s alongside status traffic", async (caps, withGain, begin) => {
     const fixture = await makeTower(caps);
     const transport = makeTransport(fixture);
     expect(await transport.sendLine("S 0 2 4")).toBe(true);
@@ -178,8 +197,9 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     expect(await transport.sendLine("S 0 0 0\n")).toBe(true);
     expect(await transport.sendLine("K\n")).toBe(true);
     expect(await result).toBe("played");
+    expect(fixture.lines.filter((line) => /^X [BQDM]$/.test(line))).toEqual([begin]);
     const notes = fixture.lines.filter((line) => line.startsWith("X N "));
-    expect(notes).toEqual(MILESTONE_NOTES.map(row => `X N ${(v1 ? row : row.slice(0, 4)).join(" ")}`));
+    expect(notes).toEqual(MILESTONE_NOTES.map(row => `X N ${(withGain ? row : row.slice(0, 4)).join(" ")}`));
     expect(notes.reduce((ms, line) => ms + Number(line.split(" ")[2]), 0)).toBe(MILESTONE_DURATION_MS);
     const duringPlayback = fixture.lines.slice(fixture.lines.indexOf("X G") + 1);
     expect(duringPlayback.indexOf("S 1 2 3")).toBeLessThan(duringPlayback.indexOf("X F"));
@@ -192,14 +212,32 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     expect(fixture.renewals.slice(1).every((ts, i) => ts - fixture.renewals[i] < 800)).toBe(true);
   });
 
-  it("sends only the requested preview rows and seals a short score before Start", async () => {
-    const fixture = await makeTower(" X1");
+  it.each([
+    ["B", " X1 D1"], ["Q", " X1 Q1 D1 M10 XM1"], ["M", " X1 M1"],
+  ] as const)("sends only the requested preview rows with X %s", async (op, caps) => {
+    const fixture = await makeTower(caps);
     const transport = makeTransport(fixture);
     const notes = MILESTONE_SCORES["mozart-march"].slice(0, 4);
     expect(await transport.playMilestone?.(new AbortController().signal, notes)).toBe("played");
-    expect(fixture.lines.filter(line => line.startsWith("X N "))).toEqual(notes.map(row => `X N ${row.join(" ")}`));
-    expect(fixture.lines.indexOf("X F")).toBeLessThan(fixture.lines.indexOf("X G"));
-    expect(fixture.lines).not.toContain("C F");
+    expect(fixture.lines.filter(line => line !== "X K")).toEqual([
+      "P", `X ${op}`, ...notes.map(row => `X N ${row.join(" ")}`), "X F", "X G",
+    ]);
+  });
+
+  it.each([
+    ["success", "B", " X1 M1", SUCCESS_CHIME_SCORES.rise],
+    ["success", "Q", " X1 Q1 D10 XD1", SUCCESS_CHIME_SCORES.rise],
+    ["success", "D", BEGIN_CAPABILITIES.M, SUCCESS_CHIME_SCORES.skip],
+    ["blocked", "B", " X1", BLOCKED_CHIME_SCORES.drop],
+    ["blocked", "Q", " X1 Q1 M1", BLOCKED_CHIME_SCORES.drop],
+    ["blocked", "D", " X1 D1", BLOCKED_CHIME_SCORES.knock],
+  ] as const)("sends the exact short %s chime with X %s (capabilities%s)", async (_kind, op, caps, notes) => {
+    const fixture = await makeTower(caps);
+    const transport = makeTransport(fixture);
+    expect(await transport.playMilestone?.(new AbortController().signal, notes, "direct")).toBe("played");
+    expect(fixture.lines.filter(line => line !== "X K")).toEqual([
+      "P", `X ${op}`, ...notes.map(row => `X N ${row.join(" ")}`), "X F", "X G",
+    ]);
   });
 
   it("refuses a port already owned by another process", async () => {
@@ -316,58 +354,66 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     expect(transport.getStatus().connected).toBe(false);
   });
 
-  it("leaves legacy playback eligible on a v4 tower without X1", async () => {
-    const fixture = await makeTower("");
+  it.each(["", " Q1", " D1"])("leaves stock chimes eligible without X1 (suffix %j)", async (caps) => {
+    const fixture = await makeTower(caps);
     const transport = makeTransport(fixture);
-    expect(await play(transport)).toBe("unavailable");
+    expect(await playBegin(transport, "D")).toBe("unavailable");
     expect(await transport.sendLine("C F")).toBe(true);
-    await waitForLine(fixture, "C F");
-    expect(fixture.lines).toEqual(["P", "C F"]);
+    expect(await transport.sendLine("C B")).toBe(true);
+    await waitForLine(fixture, "C B");
+    expect(fixture.lines).toEqual(["P", "C F", "C B"]);
   });
 
-  it.each([false, true])("does not Stop or fall back after a lost Begin reply (busy=%s)", async (busy) => {
-    const fixture = await makeTower();
-    fixture.drop = "B";
-    fixture.refuse = busy ? "B" : null;
+  it.each([
+    ["B", false], ["B", true], ["Q", false], ["Q", true], ["D", false], ["D", true], ["M", false], ["M", true],
+  ] as const)("does not Stop or fall back after a lost X %s reply (busy=%s)", async (op, busy) => {
+    const fixture = await makeTower(BEGIN_CAPABILITIES[op]);
+    fixture.drop = op;
+    if (busy) fixture.state = "p";
     const transport = makeTransport(fixture);
-    expect(await play(transport)).toBe("interrupted");
-    expect(fixture.lines).toEqual(["P", "X B"]);
+    expect(await playBegin(transport, op)).toBe("interrupted");
+    expect(fixture.lines).toEqual(["P", `X ${op}`]);
+    expect(fixture.state).toBe(busy ? "p" : "l");
     expect(transport.getStatus().connected).toBe(false);
   });
 
-  it.each([true, false])("explicitly stops the same busy attachment after Begin fails (lost=%s)", async (lost) => {
-    const fixture = await makeTower();
+  it.each([
+    ["B", true], ["B", false], ["Q", true], ["Q", false], ["D", true], ["D", false], ["M", true], ["M", false],
+  ] as const)("explicitly stops the same busy attachment after X %s fails (lost=%s)", async (op, lost) => {
+    const fixture = await makeTower(BEGIN_CAPABILITIES[op]);
+    const begin = `X ${op}`;
     fixture.state = "p";
-    fixture.drop = lost ? "B" : null;
+    fixture.drop = lost ? op : null;
     const transport = makeTransport(fixture);
-    expect(await play(transport)).toBe("interrupted");
-    expect(fixture.lines).toEqual(["P", "X B"]);
+    expect(await playBegin(transport, op)).toBe("interrupted");
+    expect(fixture.lines).toEqual(["P", begin]);
     expect(await transport.sendLine("S 0 0 0")).toBe(true);
     await waitForLine(fixture, "S 0 0 0");
     expect(fixture.state).toBe("p");
-    expect(fixture.lines).toEqual(["P", "X B", "S 0 0 0"]);
+    expect(fixture.lines).toEqual(["P", begin, "S 0 0 0"]);
 
     await stop(transport);
     expect(fixture.state).toBe("i");
     await stop(transport);
     expect(await transport.sendLine("C B")).toBe(true);
     await waitForLine(fixture, "C B");
-    expect(fixture.lines).toEqual(["P", "X B", "S 0 0 0", "X S", "C B"]);
+    expect(fixture.lines).toEqual(["P", begin, "S 0 0 0", "X S", "C B"]);
   });
 
-  it("keeps explicit Stop eligible when a status write drops a pending Begin link", async () => {
-    const fixture = await makeTower();
+  it.each(BEGIN_OPS)("keeps explicit Stop eligible when a status write drops a pending X %s link", async (op) => {
+    const fixture = await makeTower(BEGIN_CAPABILITIES[op]);
+    const begin = `X ${op}`;
     fixture.state = "p";
-    fixture.drop = "B";
+    fixture.drop = op;
     // An auxiliary PTY fd can pause slave output without unplugging the same tty.
     const control = await open(fixture.port, "r+");
     const flow = (mode: "TCOOFF" | "TCOON") => execFileSync("/usr/bin/python3", ["-I", "-S", "-c",
       "import sys, termios; termios.tcflow(3, getattr(termios, sys.argv[1]))", mode,
     ], { stdio: ["ignore", "ignore", "pipe", control.fd] });
     const transport = makeTransport(fixture);
-    const result = play(transport);
+    const result = playBegin(transport, op);
     try {
-      await waitForLine(fixture, "X B");
+      await waitForLine(fixture, begin);
       flow("TCOOFF");
       expect(await transport.sendLine("S 0 0 0")).toBe(false);
       expect(transport.getStatus().lastError).toContain("EAGAIN");
@@ -377,12 +423,12 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     }
     expect(await result).toBe("interrupted");
     expect(transport.getStatus().connected).toBe(false);
-    expect(fixture.lines).toEqual(["P", "X B"]);
+    expect(fixture.lines).toEqual(["P", begin]);
     expect(fixture.state).toBe("p");
 
     await stop(transport);
     expect(fixture.state).toBe("i");
-    expect(fixture.lines).toEqual(["P", "X B", "X S"]);
+    expect(fixture.lines).toEqual(["P", begin, "X S"]);
   });
 
   it("explicitly stops a retired attachment without waiting for a status reopen", async () => {
@@ -397,22 +443,22 @@ describe.skipIf(process.platform !== "linux")("tower serial transport on a Linux
     expect(fixture.state).toBe("i");
   });
 
-  it("does not open a replacement or replay a stale explicit Stop", async () => {
-    const old = await makeTower();
+  it.each(BEGIN_OPS)("does not send a stale explicit Stop to a replacement after losing X %s", async (op) => {
+    const old = await makeTower(BEGIN_CAPABILITIES[op]);
     const replacement = await makeTower();
     old.state = "p";
-    old.drop = "B";
+    old.drop = op;
     let discover = { port: old.port, registryId: "1:1" };
     const transport = createTowerTransport(async () => discover, "linux");
     cleanups.push(() => transport.close());
-    expect(await play(transport)).toBe("interrupted");
+    expect(await playBegin(transport, op)).toBe("interrupted");
     discover = { port: replacement.port, registryId: "1:2" };
     await stop(transport);
     expect(transport.getStatus().connected).toBe(false);
     expect(await transport.sendLine("S 0 0 0")).toBe(true);
     await waitForLine(replacement, "S 0 0 0");
     expect(replacement.lines).toEqual(["S 0 0 0"]);
-    expect(old.lines).toEqual(["P", "X B"]);
+    expect(old.lines).toEqual(["P", `X ${op}`]);
   });
 
   it("invalidates an explicit Stop when the same tty path changes identity during reopen", async () => {

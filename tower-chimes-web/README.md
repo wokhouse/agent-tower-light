@@ -1,6 +1,6 @@
 # Tower Chimes: X1 USB playback
 
-This is a **bench candidate**, not a hardware-verified release. Firmware synthesizes up to three pitches at once into PWM2 on the existing piezo. It does not send WAV samples over USB or use the computer's speakers. Solo notes and chord leads from 3,907 Hz up use a sine wave. Lower chord leads use a square wave, and the accompanying voices use quieter triangle waves. Each event has short fades. The mix stays within 112 of 256 duty counts of the midpoint even when all three voices align. This is a digital limit, not a measured sound level.
+This is a **bench candidate**, not a hardware-verified release. Firmware synthesizes up to three pitches at once into PWM2 on the existing piezo. It does not send WAV samples over USB or use the computer's speakers. Standard `X B` uses sine solos and square chord leads below 3,907 Hz. On `Q1` firmware, `X Q` also uses square solos below 3,907 Hz. Higher leads remain sine to prevent a strong harmonic from folding below the note; accompanying voices remain quieter triangle waves. Each event has short fades. The mix stays within 112 of 256 duty counts of the midpoint even when all three voices align. This is a digital limit, not a measured sound level.
 
 ## Open the player
 
@@ -21,11 +21,14 @@ The bundled catalog contains the success and blocked chirps and five milestone t
 
 ## X1 over USB CDC
 
-`0xFFFF:0x0126`, 115200 baud, ASCII, newline-delimited. The `P` reply retains `OK P v4 <enum> <mis> <fg> <host>` and appends ` X1 H5300 V1`; older X1 firmware may omit `H5300` and `V1`. Old commands and the plugin are unchanged; only explicit `P` and `X` requests receive replies. The browser checks the IDs and `X1` before issuing playback commands and uses the shared 5,000 Hz limit.
+`0xFFFF:0x0126`, 115200 baud, ASCII, newline-delimited. The `P` reply retains `OK P v4 <enum> <mis> <fg> <host>` and appends ` X1 H5300 V1 Q1 D1 M1`; older X1 firmware may omit suffix flags. Only explicit `P` and `X` requests receive replies. The browser uses `X B` and the shared 5,000 Hz limit. The Paseo plugin uses `X D` for short chirps on `D1` and `X M` for milestone tracks on `M1`. Without the corresponding flag it uses `X Q` when available or `X B`.
 
 | Command | Effect |
 | --- | --- |
 | `X B` | Clear stale loading state and begin a new score. Refused during playback. Does not start audio. |
+| `X Q` | Same as `X B`, but selects square-wave solo leads below 3,907 Hz for this score. Requires `Q1`. |
+| `X D` | Same queue and lease as `X B`, but uses the stock hardware square wave per note. Accepts a single pitch from 400–5000 Hz or a rest, with zero harmony/accent and no gain field. Requires `D1`. |
+| `X M` | Same queue and lease as `X B`. Rests turn off the output, solo notes use the `X D` hardware square wave, and chords use the mixer. For two voices, the mixer gives more drive to the harmony than `X Q` does. Send four-field note rows without gain. Requires `M1`. |
 | `X N <ms> <lead> <harmony> <accent> [gain]` | Append one event. Duration 1–4000 ms; pitches are distinct integer Hz in 200–5000 (200–5300 if `H5300` is present), with trailing zeroes for unused voices. Three zeroes is a rest. Up to 16 waiting events plus one active event. Only solos on `V1` support optional integer gain 1–128; 128 or omitted is full drive. |
 | `X F` | Seal the score: no further appends. Can be sent before or during playback. |
 | `X G` | Start the queued score. Requires at least one event. |

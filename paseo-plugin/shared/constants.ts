@@ -3,13 +3,14 @@ export const TOWER_USB_PRODUCT_ID = 0x0126;
 
 export const BRIGHTNESS_RANGE = {
   min: 4,
-  max: 63,
+  max: 128,
 } as const;
+export const MAX_LAMP_BRIGHTNESS = 63;
 
 export const BRIGHTNESS_PRESETS = [
-  { label: "Low", value: 12 },
-  { label: "Medium", value: 28 },
-  { label: "High", value: 52 },
+  { label: "Low", value: 28 },
+  { label: "Medium", value: 52 },
+  { label: "High", value: BRIGHTNESS_RANGE.max },
 ] as const;
 
 export const DEFAULT_BRIGHTNESS = 28;

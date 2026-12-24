@@ -11,7 +11,7 @@ import {
   TOWER_USB_PRODUCT_ID,
   TOWER_USB_VENDOR_ID,
 } from "../shared/constants";
-import { playMilestoneScore, type MilestoneResult } from "./milestone-playback";
+import { playMilestoneScore, type MilestonePlaybackMode, type MilestoneResult } from "./milestone-playback";
 import type { MilestoneNote } from "./milestone-score";
 import { claimLinuxTowerTty, configureTowerTty, releaseTowerTty, requireFreeLinuxTower, TtyHelperTimeout } from "./tower-tty";
 
@@ -101,7 +101,9 @@ export interface TowerTransport {
   readonly checkConnection: () => Promise<boolean>;
   readonly sendLine: (line: string) => Promise<boolean>;
   /** Only `unavailable` permits a legacy fallback. */
-  readonly playMilestone?: (signal: AbortSignal, notes?: readonly MilestoneNote[]) => Promise<MilestoneResult>;
+  readonly playMilestone?: (
+    signal: AbortSignal, notes?: readonly MilestoneNote[], mode?: MilestonePlaybackMode,
+  ) => Promise<MilestoneResult>;
   /** Explicit mute or newly blocked only, not routine status or shutdown. */
   readonly stopMilestone?: () => Promise<void>;
   readonly getStatus: () => {
@@ -379,7 +381,9 @@ export const createTowerTransport = (
     }
   };
 
-  const playMilestone = (externalSignal: AbortSignal, notes?: readonly MilestoneNote[]): Promise<MilestoneResult> => {
+  const playMilestone = (
+    externalSignal: AbortSignal, notes?: readonly MilestoneNote[], mode?: MilestonePlaybackMode,
+  ): Promise<MilestoneResult> => {
     if (closed || externalSignal.aborted || playback || stopping || performance.now() < uncertainUntil) {
       return Promise.resolve("interrupted");
     }
@@ -402,7 +406,7 @@ export const createTowerTransport = (
             writeTo(current, line);
             lastWrite = line;
             // Capture before awaiting the reply: status I/O can drop this fd meanwhile.
-            if (registryId !== null && (line === "X B" || line === "X S")) {
+            if (registryId !== null && /^X [BQDMS]$/.test(line)) {
               uncertain = { port, registryId, deviceNumber, node };
             }
           },
@@ -411,7 +415,7 @@ export const createTowerTransport = (
             uncertainUntil = Math.max(uncertainUntil, leaseUntil);
             drop(current, true);
           },
-        }, AbortSignal.any([signal, current.detached.signal]), notes);
+        }, AbortSignal.any([signal, current.detached.signal]), notes, mode);
         if (link === current && (result === "played" || lastWrite === "X S")) uncertain = null;
         return result;
       }).finally(() => { playback = null; });

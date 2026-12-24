@@ -3,6 +3,9 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+static unsigned last_direct_divider, direct_attacks;
+#define CHIME_SET_DIRECT(divider) do { last_direct_divider = (divider); ++direct_attacks; } while (0)
 #include "../chime.h"
 
 static void begin(void) {
@@ -200,7 +203,187 @@ static void cancel(void) {
   assert(chime_command("X G") == CHIME_STATE);
 }
 
+static void square_solo(void) {
+  const unsigned samples_per_event = (250u * 125u + 4u) / 8u;
+  uint8_t full[3072], half[3072];
+  assert(strstr(CHIME_PING_SUFFIX, " Q1") != NULL);
+  assert(chime_command("X S") == CHIME_OK);
+  assert(chime_command("X Q junk") == CHIME_BAD);
+  assert(chime_command("X Q") == CHIME_OK);
+  assert(chime_command("X N 250 1330 0 0") == CHIME_OK);
+  assert(chime_command("X N 250 1330 0 0 64") == CHIME_OK);
+  assert(chime_command("X F") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  assert(chime_command("X Q") == CHIME_STATE);
+  assert(chime_command("X B") == CHIME_STATE);
+  unsigned low = 0, high = 0;
+  for (unsigned i = 0; i < samples_per_event; ++i) {
+    uint8_t sample = chime_tick();
+    if (i >= 32 && i < sizeof(full) + 32) {
+      full[i - 32] = sample;
+      assert(sample == 16 || sample == 240);
+      low += sample == 16;
+      high += sample == 240;
+    }
+  }
+  assert(low > 1000 && high > 1000);
+  for (unsigned i = 0; i < samples_per_event; ++i) {
+    uint8_t sample = chime_tick();
+    if (i >= 32 && i < sizeof(half) + 32) {
+      half[i - 32] = sample;
+      assert(sample == (full[i - 32] + 128u) / 2u);
+    }
+  }
+  assert(chime_tick() == 128 && chime_state == 'd');
+  const double fundamental = power(full, sizeof(full), 1330);
+  const double third = power(full, sizeof(full), 3990);
+  assert(third > .10 * fundamental && third < .13 * fundamental);
+  printf("square 1330 Hz: third harmonic/fundamental power %.3f, half gain preserved\n", third / fundamental);
+}
+
+static void square_keeps_high_pitches_and_chords(void) {
+  const char *events[] = {"X N 250 3907 0 0", "X N 250 5274 0 0", "X N 250 5274 2300 1650", "X N 250 784 1047 1319"};
+  uint8_t old[3072];
+  for (unsigned j = 0; j < sizeof(events) / sizeof(events[0]); ++j) {
+    assert(chime_command("X S") == CHIME_OK);
+    assert(chime_command("X Q") == CHIME_OK);
+    assert(chime_command(events[j]) == CHIME_OK);
+    assert(chime_command("X G") == CHIME_OK);
+    for (unsigned i = 0; i < sizeof(old); ++i) old[i] = chime_tick();
+    begin();
+    assert(chime_command(events[j]) == CHIME_OK);
+    assert(chime_command("X G") == CHIME_OK);
+    for (unsigned i = 0; i < sizeof(old); ++i) assert(chime_tick() == old[i]);
+  }
+  assert(chime_command("X S") == CHIME_OK);
+  assert(chime_command("X Q") == CHIME_OK);
+  assert(chime_command("X N 250 3906 0 0") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  for (unsigned i = 0; i < 32; ++i) chime_tick();
+  for (unsigned i = 0; i < sizeof(old); ++i) {
+    uint8_t sample = chime_tick();
+    assert(sample == 16 || sample == 240);
+  }
+}
+
+static void direct_drive(void) {
+  assert(strstr(CHIME_PING_SUFFIX, " D1") != NULL);
+  assert(chime_command("X S") == CHIME_OK);
+  assert(chime_command("X D extra") == CHIME_BAD);
+  assert(chime_command("X D") == CHIME_OK);
+  assert(chime_command("X N 30 399 0 0") == CHIME_BAD);
+  assert(chime_command("X N 30 5001 0 0") == CHIME_BAD);
+  assert(chime_command("X N 30 1330 0 0 128") == CHIME_BAD);
+  assert(chime_command("X N 30 1330 1700 0") == CHIME_BAD);
+  assert(chime_queued == 0);
+  assert(chime_command("X N 16 1330 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 0 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 1661 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 1661 0 0") == CHIME_OK);
+  assert(chime_command("X F") == CHIME_OK);
+  direct_attacks = 0;
+  assert(chime_command("X G") == CHIME_OK);
+  assert(chime_command("X D") == CHIME_STATE);
+  const unsigned dividers[] = {47, 0, 38, 38};
+  for (unsigned event = 0; event < sizeof(dividers) / sizeof(dividers[0]); ++event) {
+    for (unsigned i = 0; i < 250; ++i) {
+      assert(chime_tick() == 128);
+      assert(last_direct_divider == dividers[event]);
+      assert(direct_attacks == event + 1);
+    }
+  }
+  assert(chime_tick() == 128 && chime_state == 'd');
+  assert(chime_command("X D") == CHIME_OK);
+  assert(chime_command("X N 1000 400 0 0") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  for (unsigned i = 0; i < CHIME_LEASE; ++i) assert(chime_tick() == 128);
+  assert(last_direct_divider == 156);
+  assert(chime_tick() == 128 && chime_state == 'e');
+  assert(chime_command("X B") == CHIME_OK);
+  assert(chime_command("X N 10 200 400 0") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  unsigned attacks = direct_attacks;
+  chime_tick();
+  assert(direct_attacks == attacks);
+  assert(chime_command("X S") == CHIME_OK);
+}
+
+static void hardware_solos_with_mixed_chord(void) {
+  uint8_t chord[250];
+  assert(strstr(CHIME_PING_SUFFIX, " M1") != NULL);
+  assert(chime_command("X S") == CHIME_OK);
+  assert(chime_command("X M") == CHIME_OK);
+  assert(chime_command("X N 16 1396 1046 0") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  for (unsigned i = 0; i < sizeof(chord); ++i) chord[i] = chime_tick();
+  assert(chime_command("X S") == CHIME_OK);
+
+  assert(chime_command("X M") == CHIME_OK);
+  assert(chime_command("X N 16 399 0 0") == CHIME_BAD);
+  assert(chime_command("X N 16 5001 0 0") == CHIME_BAD);
+  assert(chime_command("X N 16 4700 0 0 64") == CHIME_BAD);
+  assert(chime_command("X N 16 1330 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 4700 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 1396 1046 0") == CHIME_OK);
+  assert(chime_command("X N 16 0 0 0") == CHIME_OK);
+  assert(chime_command("X N 16 1661 0 0") == CHIME_OK);
+  assert(chime_command("X F") == CHIME_OK);
+  direct_attacks = 0;
+  assert(chime_command("X G") == CHIME_OK);
+  assert(chime_command("X M") == CHIME_STATE);
+  const unsigned dividers[] = {47, 13, 1, 0, 38};
+  for (unsigned event = 0; event < sizeof(dividers) / sizeof(dividers[0]); ++event) {
+    for (unsigned i = 0; i < sizeof(chord); ++i) {
+      assert(chime_tick() == (event == 2 ? chord[i] : 128));
+      assert(last_direct_divider == dividers[event]);
+      assert(direct_attacks == event + 1);
+    }
+  }
+  assert(chime_tick() == 128 && chime_state == 'd');
+  assert(chime_command("X M") == CHIME_OK);
+  assert(chime_command("X N 16 1396 1046 0") == CHIME_OK);
+  assert(chime_command("X G") == CHIME_OK);
+  for (unsigned i = 0; i < sizeof(chord); ++i) assert(chime_tick() == chord[i]);
+  assert(chime_tick() == 128 && chime_state == 'u');
+  assert(chime_command("X S") == CHIME_OK);
+}
+
+static void hybrid_chord_balance(void) {
+  /* All five stored endings, plus one that exercises the high sine lead. */
+  static const uint16_t pairs[][2] = {
+    {3520, 2216}, {932, 1396}, {1396, 1046}, {3136, 2636}, {880, 740}, {5274, 2300},
+  };
+  for (unsigned j = 0; j < sizeof(pairs) / sizeof(pairs[0]); ++j) {
+    uint8_t signal[4096];
+    char note[32];
+    const unsigned lead = pairs[j][0], harmony = pairs[j][1];
+    snprintf(note, sizeof(note), "X N 360 %u %u 0", lead, harmony);
+    double a[2], b[2];
+    for (unsigned m = 0; m < 2; ++m) {
+      assert(chime_command("X S") == CHIME_OK);
+      assert(chime_command(m == 0 ? "X Q" : "X M") == CHIME_OK);
+      assert(chime_command(note) == CHIME_OK);
+      assert(chime_command("X G") == CHIME_OK);
+      for (unsigned i = 0; i < 64u; ++i) chime_tick();
+      for (unsigned i = 0; i < sizeof(signal); ++i) {
+        signal[i] = chime_tick();
+        assert(signal[i] >= 16 && signal[i] <= 240);
+      }
+      a[m] = power(signal, sizeof(signal), lead);
+      b[m] = power(signal, sizeof(signal), harmony);
+    }
+    assert(b[1] > b[0] * 3.8 && b[1] < b[0] * 4.3);
+    assert(a[1] > a[0] * .33 && a[1] < a[0] * .40);
+    assert(b[1] > a[1] * .68 && b[1] < a[1] * 1.30);
+  }
+}
+
 int main(void) {
+  hybrid_chord_balance();
+  hardware_solos_with_mixed_chord();
+  direct_drive();
+  square_solo();
+  square_keeps_high_pitches_and_chords();
   completion();
   solo_drive();
   solo_level();
@@ -210,6 +393,6 @@ int main(void) {
   high_chord_pitch();
   lease_and_underrun();
   cancel();
-  puts("9 firmware host checks passed");
+  puts("14 firmware host checks passed");
   return 0;
 }

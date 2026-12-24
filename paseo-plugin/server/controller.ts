@@ -30,7 +30,8 @@ import {
   type TowerTestAction,
 } from "../shared/contracts";
 import type { MilestoneTuneId } from "../shared/milestones";
-import { MILESTONE_SCORES } from "./milestone-score";
+import type { BlockedChimeId, SuccessChimeId } from "../shared/chimes";
+import { BLOCKED_CHIME_SCORES, MILESTONE_SCORES, SUCCESS_CHIME_SCORES } from "./milestone-score";
 import {
   EMPTY_COUNTS,
   EMPTY_LIGHTS,
@@ -48,8 +49,6 @@ import {
 import { createTowerTransport, type TowerTransport } from "./usb";
 
 const LOCAL_HOST_COUNT = 1;
-const MILESTONE_MIN_MS = 30 * 60_000;
-const PREVIEW_MAX_MS = 5000;
 // A matching attention update usually arrives immediately. Do not carry a
 // completion forward to an unrelated success after a source gap or restart.
 const MILESTONE_MATCH_MS = 15_000;
@@ -72,6 +71,7 @@ interface ControllerState {
   previousSnapshot: TowerSnapshot | null;
   lastSentLights: TowerLights | null;
   lastSentBrightness: number | null;
+  lastSentInverted: boolean | null;
   lastChirpAt: number;
   testHoldUntil: number;
   lastClientSyncAt: number | null;
@@ -101,6 +101,15 @@ interface ObservedTurn {
   pausedMs: number;
   finishedAt: number | null;
   attentionSeen: boolean;
+}
+
+type ChimeKind = "blocked" | "finished";
+type ShortChimeChoices = { successChime?: SuccessChimeId; blockedChime?: BlockedChimeId };
+interface AudioSession {
+  readonly kind: ChimeKind | "preview";
+  readonly abort: AbortController;
+  readonly done: Promise<void>;
+  checking: ObservedTurn | null;
 }
 
 const activeTurnMs = (turn: ObservedTurn, at: number): number =>
@@ -204,6 +213,7 @@ export const startTowerController = (
     previousSnapshot: null,
     lastSentLights: null,
     lastSentBrightness: null,
+    lastSentInverted: null,
     lastChirpAt: 0,
     testHoldUntil: 0,
     lastClientSyncAt: null,
@@ -225,48 +235,94 @@ export const startTowerController = (
   let hostLookupInFlight = false;
   let successGeneration = 0;
   let pending: { run: ObservedTurn; deadline: number; timer: ReturnType<typeof setTimeout> } | null = null;
-  let milestone: { abort: AbortController; done: Promise<void>; checking: ObservedTurn | null; preview?: true } | null = null;
+  let milestone: AudioSession | null = null;
 
   const stopMilestone = (explicit = false): Promise<void> | undefined => {
     const current = milestone;
     current?.abort.abort();
+    // A roster check owns no audio. Its aborted continuation cannot play.
+    const checking = current != null && current.checking !== null;
+    if (checking) milestone = null;
     if (explicit && transport.stopMilestone) {
       return transport.stopMilestone().catch((error: unknown) => {
         console.error(`[agent-tower-light] Milestone stop: ${String(error)}`);
       });
     }
-    return current?.done;
+    return checking ? undefined : current?.done;
   };
 
-  const canChirpFinished = (): boolean =>
-    !state.disposed && state.settings.enabled && state.settings.soundEnabled && state.settings.chirpOnFinished;
+  const audioEnabled = (): boolean => !state.disposed && state.settings.enabled && state.settings.soundEnabled;
+  const canChirp = (kind: ChimeKind): boolean =>
+    audioEnabled() && (kind === "blocked" ? state.settings.chirpOnBlocked : state.settings.chirpOnFinished);
+  const canChirpFinished = (): boolean => canChirp("finished");
+  const milestoneMinMs = (): number => state.settings.milestoneMinutes * 60_000;
+
+  const shortScore = (kind: ChimeKind, choices: ShortChimeChoices = {}) => {
+    if (kind === "blocked") {
+      const id = choices.blockedChime ?? state.settings.blockedChime;
+      return id === "stock" ? undefined : BLOCKED_CHIME_SCORES[id];
+    }
+    const id = choices.successChime ?? state.settings.successChime;
+    return id === "stock" ? undefined : SUCCESS_CHIME_SCORES[id];
+  };
+
+  const playShort = async (kind: ChimeKind, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted || !canChirp(kind)) return;
+    const notes = shortScore(kind);
+    if (notes && transport.playMilestone) {
+      const result = await transport.playMilestone(signal, notes, "direct");
+      if (result !== "unavailable" || signal.aborted || !canChirp(kind)) return;
+    }
+    await transport.sendLine(formatChirpCommand(kind));
+  };
+
+  const startShort = async (kind: ChimeKind): Promise<void> => {
+    if (!canChirp(kind) || (milestone && !milestone.abort.signal.aborted)) return;
+    if (!shortScore(kind) || !transport.playMilestone) {
+      await transport.sendLine(formatChirpCommand(kind));
+      return;
+    }
+    const abort = new AbortController();
+    const done = Promise.resolve().then(() => playShort(kind, abort.signal)).catch((error: unknown) => {
+      console.error(`[agent-tower-light] ${kind} chime: ${String(error)}`);
+    }).finally(() => {
+      if (milestone?.abort === abort) milestone = null;
+    });
+    milestone = { kind, abort, done, checking: null };
+  };
 
   const startMilestone = (run: ObservedTurn): void => {
     const abort = new AbortController();
     const generation = successGeneration;
     const done = Promise.resolve().then(async () => {
       if (abort.signal.aborted || !canChirpFinished()) return;
+      if (!state.settings.milestoneEnabled || run.finishedAt === null || activeTurnMs(run, run.finishedAt) < milestoneMinMs()) {
+        if (milestone?.abort === abort) milestone.checking = null;
+        await playShort("finished", abort.signal);
+        return;
+      }
       // The workspace edge alone cannot name its owner. A complete daemon
       // roster at both ends (including hidden and archived agents) avoids
       // guessing from the relative arrival order of sibling terminal hooks.
-      const ownsEdge = await run.soleAgentAtStart && await run.verifySoleAgent();
+      const ownsEdge = await run.soleAgentAtStart && !abort.signal.aborted && await run.verifySoleAgent();
       if (abort.signal.aborted || !canChirpFinished() || now() < state.testHoldUntil ||
           (run.background && !state.settings.includeBackground)) return;
-      if (!ownsEdge || run.ambiguous || generation !== successGeneration) {
-        await transport.sendLine(formatChirpCommand("finished"));
+      if (milestone?.abort === abort) milestone.checking = null;
+      if (!ownsEdge || run.ambiguous || generation !== successGeneration || !state.settings.milestoneEnabled ||
+          activeTurnMs(run, run.finishedAt) < milestoneMinMs()) {
+        await playShort("finished", abort.signal);
         return;
       }
-      if (milestone?.abort === abort) milestone.checking = null;
       const result = await transport.playMilestone?.(abort.signal, MILESTONE_SCORES[state.settings.milestoneTune]);
       if (result === "unavailable" && !abort.signal.aborted && canChirpFinished()) {
-        await transport.sendLine(formatChirpCommand("finished"));
+        await playShort("finished", abort.signal);
       }
     }).catch((error: unknown) => {
       console.error(`[agent-tower-light] Milestone playback: ${String(error)}`);
     }).finally(() => {
       if (milestone?.abort === abort) milestone = null;
     });
-    milestone = { abort, done, checking: run };
+    milestone = { kind: "finished", abort, done, checking: run };
   };
 
   const forgetCandidate = (run: ObservedTurn): void => {
@@ -296,7 +352,7 @@ export const startTowerController = (
     if (long) {
       startMilestone(run);
     } else {
-      void transport.sendLine(formatChirpCommand("finished")).catch((error: unknown) => {
+      void startShort("finished").catch((error: unknown) => {
         console.error(`[agent-tower-light] Deferred finished chirp: ${String(error)}`);
       });
     }
@@ -352,11 +408,12 @@ export const startTowerController = (
   const pushLightsToHardware = async (lights: TowerLights, force: boolean): Promise<boolean> => {
     const effectiveLights: TowerLights = state.settings.enabled ? lights : EMPTY_LIGHTS;
     const brightness = state.settings.brightness;
+    const inverted = state.settings.invertLedOrder;
     const unchanged =
       !force &&
       transport.getStatus().connected &&
       lightsEqual(state.lastSentLights, effectiveLights) &&
-      state.lastSentBrightness === brightness;
+      state.lastSentBrightness === brightness && state.lastSentInverted === inverted;
     if (unchanged) {
       return true;
     }
@@ -367,7 +424,7 @@ export const startTowerController = (
     // Begin when the transport no longer tracks the firmware's playing score.
     const cmd = !isAnyLightOn(effectiveLights)
       ? "S 0 0 0\n"
-      : formatStateCommand(effectiveLights, brightness);
+      : formatStateCommand(effectiveLights, brightness, inverted);
     const sent = await transport.sendLine(cmd);
     if (sent && wakingFromOff && coldWakeResendMs > 0 && !state.disposed) {
       await sleepMs(coldWakeResendMs);
@@ -378,6 +435,7 @@ export const startTowerController = (
     if (sent) {
       state.lastSentLights = effectiveLights;
       state.lastSentBrightness = brightness;
+      state.lastSentInverted = inverted;
       console.log(`[agent-tower-light] State -> ${cmd.trim()}`);
     } else {
       console.error(
@@ -426,7 +484,7 @@ export const startTowerController = (
         : source === "client" && localHostId ? `${localHostId}:${run.workspaceId}` : undefined;
       if (!id || !finishedEdges.includes(id)) continue;
       if (!run.attentionSeen && !suppressChirp && !inTestHold && !newlyBlocked &&
-          chirp === "finished" && finishedEdges.length === 1 && transport.playMilestone &&
+          chirp === "finished" && finishedEdges.length === 1 && state.settings.milestoneEnabled && transport.playMilestone &&
           (previous?.workingIds.has(id) || previous?.blockedIds.has(id))) {
         run.attentionSeen = true;
         candidate = run;
@@ -461,11 +519,7 @@ export const startTowerController = (
     const timestamp = now();
     if (chirp === "blocked") {
       state.lastChirpAt = timestamp;
-      const sendBlocked = async (): Promise<void> => {
-        if (!state.disposed && state.settings.enabled && state.settings.soundEnabled && state.settings.chirpOnBlocked) {
-          await transport.sendLine(formatChirpCommand("blocked"));
-        }
-      };
+      const sendBlocked = () => startShort("blocked");
       if (stopping) {
         void stopping.then(sendBlocked).catch((error: unknown) => {
           console.error(`[agent-tower-light] Deferred blocked chirp: ${String(error)}`);
@@ -487,7 +541,7 @@ export const startTowerController = (
       if (candidate) forgetCandidate(candidate);
       return;
     }
-    if (candidate && candidates.get(candidate.workspaceId) === candidate) {
+    if (state.settings.milestoneEnabled && candidate && candidates.get(candidate.workspaceId) === candidate) {
       const remaining = observedAt + MILESTONE_HOOK_WAIT_MS - elapsedNow();
       if (candidate.finishedAt !== null && remaining > 0 &&
           candidate.finishedAt - observedAt <= MILESTONE_HOOK_WAIT_MS &&
@@ -497,7 +551,7 @@ export const startTowerController = (
         return;
       }
       if (candidate.finishedAt === null && remaining > 0 &&
-          activeTurnMs(candidate, observedAt) + MILESTONE_HOOK_WAIT_MS >= MILESTONE_MIN_MS) {
+          activeTurnMs(candidate, observedAt) + MILESTONE_HOOK_WAIT_MS >= milestoneMinMs()) {
         // Reserve the existing chirp for this exact turn, outside the LED path.
         pending = { run: candidate, deadline: observedAt + MILESTONE_HOOK_WAIT_MS,
           timer: setTimeout(() => settlePending(false), remaining) };
@@ -505,7 +559,7 @@ export const startTowerController = (
       }
       forgetCandidate(candidate);
     }
-    await transport.sendLine(formatChirpCommand("finished"));
+    await startShort("finished");
   };
 
   const refreshFromSource = async (
@@ -603,14 +657,15 @@ export const startTowerController = (
   const unsubscribeSettings = settingsHandle.subscribe((updated) => {
     const before = state.settings;
     applySettingsState(updated);
-    if (!canChirpFinished()) {
-      cancelSuccess();
-      // Each explicit transition can stop an uncertain session even if a
-      // different setting already prevented new completion audio.
-      const explicit = (before.soundEnabled && !state.settings.soundEnabled) ||
-        (before.enabled && !state.settings.enabled) || (before.chirpOnFinished && !state.settings.chirpOnFinished);
-      void stopMilestone(explicit);
-    }
+    if (!canChirpFinished()) cancelSuccess();
+    else if (before.milestoneEnabled && !state.settings.milestoneEnabled) settlePending(false);
+    // These settings can still stop an uncertain session even if a different
+    // setting already prevented new audio.
+    const globalStop = (before.soundEnabled && !state.settings.soundEnabled) || (before.enabled && !state.settings.enabled);
+    const finishedStop = before.chirpOnFinished && !state.settings.chirpOnFinished &&
+      (milestone === null || milestone.kind === "finished");
+    const blockedStop = before.chirpOnBlocked && !state.settings.chirpOnBlocked && milestone?.kind === "blocked";
+    if (globalStop || finishedStop || blockedStop) void stopMilestone(true);
     state.testHoldUntil = 0;
     if (!state.settingsLoaded) {
       return;
@@ -658,8 +713,8 @@ export const startTowerController = (
         turns.delete(agent.id);
         if (candidates.get(run.workspaceId) === run) {
           const endedAt = elapsedNow();
-          const qualified = outcome.kind === "completed" && agent.workspaceId === run.workspaceId &&
-            (!agent.background || state.settings.includeBackground) && activeTurnMs(run, endedAt) >= MILESTONE_MIN_MS;
+          const qualified = state.settings.milestoneEnabled && outcome.kind === "completed" && agent.workspaceId === run.workspaceId &&
+            (!agent.background || state.settings.includeBackground) && activeTurnMs(run, endedAt) >= milestoneMinMs();
           if (qualified) run.finishedAt = endedAt;
           if (pending?.run === run) settlePending(qualified && endedAt <= pending.deadline);
           else if (!qualified) forgetCandidate(run);
@@ -765,37 +820,43 @@ export const startTowerController = (
     action: TowerTestAction,
     paseo: PaseoApi,
     tune: MilestoneTuneId = state.settings.milestoneTune,
+    choices?: ShortChimeChoices,
   ): Promise<{ ok: boolean; message: string }> => {
     if (action === "stop_preview") {
-      if (milestone?.preview) await stopMilestone(true);
+      if (milestone?.kind === "preview") await stopMilestone(true);
       return { ok: true, message: "Preview stop requested" };
     }
-    if (action === "preview_tune") {
-      if (state.disposed || !state.settings.enabled || !state.settings.soundEnabled) {
+    if (action === "preview_tune" || action === "preview_success" || action === "preview_blocked" ||
+        action === "chirp_finished" || action === "chirp_blocked") {
+      if (!state.settingsLoaded || !audioEnabled()) {
         return { ok: false, message: "Enable tower sound to preview a tune" };
       }
       if (state.previousSnapshot?.lights.blocked) {
         return { ok: false, message: "Clear the blocked workspace before previewing" };
       }
-      if (!transport.playMilestone) return { ok: false, message: "Tune previews require X1 firmware" };
       if (milestone !== null) return { ok: false, message: "Tower already playing" };
+      const kind = action === "preview_blocked" || action === "chirp_blocked" ? "blocked" : "finished";
+      const milestonePreview = action === "preview_tune";
+      const score = milestonePreview ? MILESTONE_SCORES[tune] : shortScore(kind, choices);
+      const play = transport.playMilestone;
+      if (score && !play) return { ok: false, message: "Tune previews require X1 firmware" };
       cancelSuccess();
       const abort = new AbortController();
-      const score = MILESTONE_SCORES[tune];
-      let ms = 0;
-      const end = score.findIndex(([duration]) => (ms += duration) > PREVIEW_MAX_MS);
-      const notes = end === -1 ? score : score.slice(0, end);
-      const play = transport.playMilestone;
-      const result = Promise.resolve().then(() => abort.signal.aborted ? "interrupted" as const : play(abort.signal, notes))
+      const result = Promise.resolve().then(async () => {
+        if (abort.signal.aborted || !audioEnabled()) return "interrupted" as const;
+        if (score && play) return milestonePreview ? play(abort.signal, score) : play(abort.signal, score, "direct");
+        return await transport.sendLine(formatChirpCommand(kind)) ? "played" as const : "disconnected" as const;
+      })
         .catch((error: unknown) => {
           console.error(`[agent-tower-light] Tune preview: ${String(error)}`);
           return "interrupted" as const;
         }).finally(() => {
           if (milestone?.abort === abort) milestone = null;
         });
-      milestone = { abort, done: result.then(() => {}), checking: null, preview: true };
+      milestone = { kind: "preview", abort, done: result.then(() => {}), checking: null };
       switch (await result) {
         case "played": return { ok: true, message: "Preview played" };
+        case "disconnected": return { ok: false, message: "Tower not connected" };
         case "unavailable": return { ok: false, message: "Connect a tower with X1 firmware to preview" };
         case "interrupted": return { ok: false, message: "Preview interrupted" };
       }
@@ -846,21 +907,14 @@ export const startTowerController = (
       }
       return { ok, message: ok ? "Tower turned off (5 s preview)" : "Tower not connected" };
     }
-    if (action === "chirp_blocked") {
-      const ok = await transport.sendLine(formatChirpCommand("blocked"));
-      return { ok, message: ok ? "Played blocked chirp" : "Tower not connected" };
-    }
-    if (action === "chirp_finished") {
-      const ok = await transport.sendLine(formatChirpCommand("finished"));
-      return { ok, message: ok ? "Played finished chirp" : "Tower not connected" };
-    }
     const testLights: TowerLights = {
       blocked: action === "all_on" || action === "blocked",
       finished: action === "all_on" || action === "finished",
       working: action === "all_on" || action === "working",
     };
     state.testHoldUntil = now() + testHoldMs;
-    const cmd = formatStateCommand(testLights, brightness);
+    const inverted = state.settings.invertLedOrder;
+    const cmd = formatStateCommand(testLights, brightness, inverted);
     const waking = !isAnyLightOn(state.lastSentLights);
     const ok = await transport.sendLine(cmd);
     if (ok && waking && coldWakeResendMs > 0 && !state.disposed) {
@@ -872,13 +926,14 @@ export const startTowerController = (
     if (ok) {
       state.lastSentLights = testLights;
       state.lastSentBrightness = brightness;
+      state.lastSentInverted = inverted;
       state.lampEngaged = false;
       state.lastSentLampBrightness = null;
     }
     return { ok, message: ok ? `Lit ${action === "all_on" ? "all bands" : `${action} band`} (5 s preview)` : "Tower not connected" };
   };
 
-  server.handle(towerTestRpc, (input, context) => runTestAction(input.action, context.paseo, input.tune));
+  server.handle(towerTestRpc, (input, context) => runTestAction(input.action, context.paseo, input.tune, input));
 
   return async () => {
     state.disposed = true;

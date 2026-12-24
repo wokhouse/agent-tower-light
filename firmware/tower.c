@@ -5,7 +5,19 @@
 /* No IRQ except Timer2 is enabled; USB stays polled in the foreground. */
 #define CHIME_LOCK() (ET2 ? (ET2 = 0, 1) : 0)
 #define CHIME_UNLOCK(was_enabled) (ET2 = (was_enabled))
+#define CHIME_SET_DIRECT(value) do { \
+  uint8_t divider = (value); \
+  PWM_CTRL = bPWM_CLR_ALL; \
+  PWM2_ = 0; \
+  if (divider) { \
+    PWM_CK_SE = divider; \
+    PWM_CTRL = 0; \
+    PWM_DATA2 = 128; \
+    PWM_CTRL = bPWM2_OUT_EN; \
+  } \
+} while (0)
 #include "chime.h"
+#include "led_frame.h"
 
 #if F_CPU != 16000000UL
 #error "Tower firmware timing requires 16 MHz F_CPU"
@@ -14,24 +26,11 @@
 SBIT(DIN,  0x90, 5);
 SBIT(EN_N, 0x90, 4);
 
-/* Hardware limits & frame layout (SKC6812RGBW GRBW x 3 pixels = 12 bytes) */
-#define FRAME_BYTES            12
-#define PIX_D1_BLUE            2
-#define PIX_D1_WHITE           3
-#define PIX_D2_GREEN           4
-#define PIX_D2_WHITE           7
-#define PIX_D3_RED             9
-#define PIX_D3_WHITE           11
-#define MAX_CHANNEL_LEVEL      63
 #define LAMP_WHITE_LEVEL       24
 
 /* Piezo bounds & chirp definitions (Murata PKLCS1212E4001-R1, 4 kHz peak) */
-#define TONE_MIN_HZ            400u
-#define TONE_MAX_HZ            5000u
 #define TONE_MIN_MS            10u
 #define TONE_MAX_MS            1000u
-#define PWM_CLOCK_DIV_BASE     62500UL
-#define PWM_HALF_DUTY          128
 
 /* Blocked: B10 Inquisitive Hop (E6 -> G6 -> F#6 -> A6, unresolved question) */
 #define CHIRP_BLOCKED_HZ1      1330u
@@ -70,7 +69,6 @@ SBIT(EN_N, 0x90, 4);
 
 /* Protocol parser limits */
 #define LINE_BUF_SIZE          40
-#define PARSE_MAX_VALUE        6000u
 #define ASCII_PRINTABLE_MIN    32
 #define ASCII_PRINTABLE_MAX    126
 #define WCH_BOOTLOADER_ADDR    0x3800u
@@ -185,13 +183,14 @@ static void sound_stop(void) {
 }
 
 /* Fsys/4 = 4 MHz. Timer2 reloads every 256 clocks, once per four
- * PWM cycles at Fsys/256 = 62.5 kHz. Only this ISR writes the mix. */
+ * PWM cycles at Fsys/256 = 62.5 kHz. For a direct note it only times
+ * note changes; the PWM peripheral drives it without sample updates. */
 void chime_sample_tick(void) __interrupt (INT_NO_TMR2) __using (1) {
   uint8_t duty;
   TF2 = 0;
   duty = chime_tick();
   if (chime_state == 'p') {
-    PWM_DATA2 = duty;
+    if (!chime_direct) PWM_DATA2 = duty;
   } else {
     ET2 = 0;
     TR2 = 0;
@@ -204,11 +203,7 @@ static void chime_start_pwm(void) {
   T2CON = 0;
   RCAP2H = TH2 = 0xff;
   RCAP2L = TL2 = 0x00;
-  PWM_CTRL = bPWM_CLR_ALL;
-  PWM_CK_SE = 1;
-  PWM_CTRL = 0;
-  PWM_DATA2 = 128;
-  PWM_CTRL = bPWM2_OUT_EN;
+  CHIME_SET_DIRECT(chime_direct ? 0 : 1);
   ET2 = 1;
   TR2 = 1;
   EA = 1;
@@ -254,16 +249,8 @@ static void show_frame(void) {
   delay_ms_usb(LATCH_DELAY_MS);
 }
 
-static void show_lamp(uint8_t level) {
-  if (level > MAX_CHANNEL_LEVEL) level = MAX_CHANNEL_LEVEL;
-  if (level == 0) {
-    pixels_off();
-    return;
-  }
-  memset(frame, 0, sizeof(frame));
-  frame[PIX_D1_WHITE] = level;
-  frame[PIX_D2_WHITE] = level;
-  frame[PIX_D3_WHITE] = level;
+static void show_lamp(uint16_t level) {
+  parse_lamp_frame(frame, level);
   show_frame();
 }
 
@@ -277,12 +264,9 @@ static void mark_host_active(void) {
 static void beep(uint16_t hz, uint16_t ms) {
   uint8_t div;
   if (hz < TONE_MIN_HZ || hz > TONE_MAX_HZ || ms < TONE_MIN_MS || ms > TONE_MAX_MS) return;
-  div = (uint8_t)((PWM_CLOCK_DIV_BASE + hz / 2) / hz);
+  div = tone_divider(hz);
   sound_stop();
-  PWM_CK_SE = div;
-  PWM_CTRL = 0;
-  PWM_DATA2 = PWM_HALF_DUTY;
-  PWM_CTRL = bPWM2_OUT_EN;
+  CHIME_SET_DIRECT(div);
   delay_ms_usb(ms);
   sound_stop();
 }
@@ -345,21 +329,6 @@ static void put_hex(uint8_t v) {
   CDC_write(hx[v & 0x0F]);
 }
 
-static uint8_t parse_u16(uint8_t *pos, uint16_t *out) {
-  uint16_t v = 0;
-  uint8_t digits = 0;
-  char c;
-  while ((c = line_buf[*pos]) >= '0' && c <= '9') {
-    if (v > PARSE_MAX_VALUE) return 0;
-    v = v * 10u + (uint8_t)(c - '0');
-    (*pos)++;
-    digits = 1;
-  }
-  if (!digits) return 0;
-  *out = v;
-  return 1;
-}
-
 static void enter_bootloader(void) {
   EA = 0;
   sound_stop();
@@ -398,7 +367,7 @@ static void handle_chime(void) {
 
 static void handle_line(void) {
   uint8_t pos;
-  uint16_t a, b, c;
+  uint16_t a, b;
 
   /* Only explicit P and X requests reply. Legacy write-only hosts stay silent. */
   if (!strcmp(line_buf, "P")) {
@@ -410,7 +379,7 @@ static void handle_line(void) {
     put_hex(USB_INT_FG);
     CDC_write(' ');
     put_hex(host_connected);
-    CDC_println(CHIME_PING_SUFFIX);
+    CDC_println(CHIME_PING_SUFFIX " LED1");
     return;
   }
   if (line_buf[0] == 'X' && line_buf[1] == ' ') {
@@ -432,13 +401,13 @@ static void handle_line(void) {
   }
   if (line_buf[0] == 'L' && line_buf[1] == ' ') {
     pos = 2;
-    if (!parse_u16(&pos, &a) || line_buf[pos] != 0) return;
+    if (!parse_u16(line_buf, &pos, &a) || line_buf[pos] != 0) return;
     sound_stop();
     host_connected = 0;
     host_idle_ms = 0;
     lamp_pending = 0;
     resume_restore = 0;
-    show_lamp(a > MAX_CHANNEL_LEVEL ? MAX_CHANNEL_LEVEL : (uint8_t)a);
+    show_lamp(a);
     return;
   }
   if (!strcmp(line_buf, "O")) {
@@ -462,25 +431,15 @@ static void handle_line(void) {
     return;
   }
   if (line_buf[0] == 'S' && line_buf[1] == ' ') {
-    pos = 2;
-    if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
-    if (!parse_u16(&pos, &b) || line_buf[pos++] != ' ') return;
-    if (!parse_u16(&pos, &c) || line_buf[pos] != 0)     return;
+    if (!parse_status_frame(frame, line_buf)) return;
     mark_host_active();
-    if (a > MAX_CHANNEL_LEVEL) a = MAX_CHANNEL_LEVEL;
-    if (b > MAX_CHANNEL_LEVEL) b = MAX_CHANNEL_LEVEL;
-    if (c > MAX_CHANNEL_LEVEL) c = MAX_CHANNEL_LEVEL;
-    memset(frame, 0, sizeof(frame));
-    frame[PIX_D1_BLUE]  = (uint8_t)c;
-    frame[PIX_D2_GREEN] = (uint8_t)b;
-    frame[PIX_D3_RED]   = (uint8_t)a;
     show_frame();
     return;
   }
   if (line_buf[0] == 'T' && line_buf[1] == ' ') {
     pos = 2;
-    if (!parse_u16(&pos, &a) || line_buf[pos++] != ' ') return;
-    if (!parse_u16(&pos, &b) || line_buf[pos] != 0)     return;
+    if (!parse_u16(line_buf, &pos, &a) || line_buf[pos++] != ' ') return;
+    if (!parse_u16(line_buf, &pos, &b) || line_buf[pos] != 0)     return;
     mark_host_active();
     beep(a, b);
     return;
