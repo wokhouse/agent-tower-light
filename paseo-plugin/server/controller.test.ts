@@ -3,7 +3,6 @@ import type { PluginHookEvents, PluginServerContext, PluginSettingsState } from 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CHIRP_COOLDOWN_MS,
-  CLIENT_SYNC_TTL_MS,
   DEFAULT_BRIGHTNESS,
 } from "../shared/constants";
 import {
@@ -18,11 +17,12 @@ import { MILESTONE_TUNE_IDS, type MilestoneTuneId } from "../shared/milestones";
 import type { BlockedChimeId, SuccessChimeId } from "../shared/chimes";
 import { startTowerController } from "./controller";
 import { BLOCKED_CHIME_SCORES, MILESTONE_SCORES, SUCCESS_CHIME_SCORES } from "./milestone-score";
-import type { NormalizedWorkspace, ParseWorkspacesResult } from "./state";
+import type { NormalizedWorkspace } from "./state";
 import type { TowerTransport } from "./usb";
 
-const POLL_MS = 1000;
+const STEP_MS = 1000;
 const TEST_HOLD_MS = 5000;
+const IDLE_GAP_MS = 60_000;
 const INITIAL_TIME_MS = 10_000;
 type ChimeOverrides = { successChime?: SuccessChimeId; blockedChime?: BlockedChimeId };
 type TestInput = ChimeOverrides & { action: TowerTestAction; tune?: MilestoneTuneId };
@@ -47,13 +47,19 @@ interface FakeHarness {
     workspaces: readonly SyncedWorkspaceInput[],
     hostCount: number,
   ) => Promise<{ ok: boolean }>;
-  readonly cliFetchCount: () => number;
   readonly setRoster: (agents: readonly { id: string; workspaceId: string }[], hasMore?: boolean) => void;
   readonly deferNextRoster: (until: Promise<void>) => void;
   readonly resolveInitialSettings: (values: TowerSettingsValues) => void;
   readonly closeCount: () => number;
   readonly emitHook: <Name extends keyof PluginHookEvents>(name: Name, event: PluginHookEvents[Name]) => Promise<void>;
 }
+
+const toSyncedWorkspaces = (workspaces: readonly NormalizedWorkspace[]): SyncedWorkspaceInput[] =>
+  workspaces.map((entry) => ({
+    id: entry.id.includes(":") ? entry.id : `local:${entry.id}`,
+    status: entry.status,
+    background: entry.background,
+  }));
 
 const flushMicrotasks = async (): Promise<void> => {
   await Promise.resolve();
@@ -72,7 +78,6 @@ const createHarness = (
     connected: true,
     nowMs: INITIAL_TIME_MS,
     closeCalls: 0,
-    cliFetchCalls: 0,
     settingsListener: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
     resolveRead: null as ((state: PluginSettingsState<typeof TowerSettingsSchema>) => void) | null,
     statusHandler: null as (() => TowerStatus) | null,
@@ -165,14 +170,6 @@ const createHarness = (
     },
   } as unknown as PluginServerContext;
 
-  const fetchWorkspaces = async (): Promise<ParseWorkspacesResult> => {
-    mutable.cliFetchCalls += 1;
-    return {
-      ok: true,
-      workspaces: mutable.workspaces,
-    };
-  };
-
   return {
     server,
     transport,
@@ -181,6 +178,7 @@ const createHarness = (
     deferNextRoster: (until) => { nextRosterDelay = until; },
     setWorkspaces: (workspaces) => {
       mutable.workspaces = workspaces;
+      void mutable.syncHandler?.({ workspaces: toSyncedWorkspaces(workspaces), hostCount: 1 });
     },
     setConnected: (connected) => {
       mutable.connected = connected;
@@ -214,8 +212,8 @@ const createHarness = (
       }
       return mutable.syncHandler({ workspaces, hostCount });
     },
-    cliFetchCount: () => mutable.cliFetchCalls,
     resolveInitialSettings: (values) => {
+      void mutable.syncHandler?.({ workspaces: toSyncedWorkspaces(mutable.workspaces), hostCount: 1 });
       mutable.resolveRead?.({ status: "ready", values, revision: "rev-1" });
     },
     closeCount: () => mutable.closeCalls,
@@ -224,30 +222,29 @@ const createHarness = (
       if (!handler) throw new Error(`Unregistered hook: ${name}`);
       await handler(payload as never, hookContext);
     },
-    ...((): { readonly _start: (s: PluginServerContext) => () => Promise<void> } => ({
-      _start: (s) =>
+    ...((): { readonly _start: (s: PluginServerContext, keepaliveIntervalMs?: number) => () => Promise<void> } => ({
+      _start: (s, keepaliveIntervalMs = 0) =>
         startTowerController(s, {
           transport,
-          fetchWorkspaces,
           now: () => mutable.nowMs,
-          pollIntervalMs: POLL_MS,
           testHoldMs: TEST_HOLD_MS,
           coldWakeResendMs: 0,
-          keepaliveIntervalMs: 0,
+          keepaliveIntervalMs,
         }),
     }))(),
-  } as FakeHarness & { readonly _start: (s: PluginServerContext) => () => Promise<void> };
+  } as FakeHarness & { readonly _start: (s: PluginServerContext, keepaliveIntervalMs?: number) => () => Promise<void> };
 };
 
 const startWithHarness = (
   initialWorkspaces: readonly NormalizedWorkspace[],
   playMilestone?: Playback,
   stopMilestone?: () => Promise<void>,
+  keepaliveIntervalMs = 0,
 ): { readonly harness: FakeHarness; readonly dispose: () => Promise<void> } => {
   const harness = createHarness(initialWorkspaces, playMilestone, stopMilestone) as FakeHarness & {
-    readonly _start: (s: PluginServerContext) => () => Promise<void>;
+    readonly _start: (s: PluginServerContext, keepaliveIntervalMs?: number) => () => Promise<void>;
   };
-  const dispose = harness._start(harness.server);
+  const dispose = harness._start(harness.server, keepaliveIntervalMs);
   return { harness, dispose };
 };
 
@@ -280,7 +277,7 @@ describe("startTowerController", () => {
     await flushMicrotasks();
     expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS}\n`);
     harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, invertLedOrder: true });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS} 1\n`);
     expect(await harness.callTestRpc("blocked")).toMatchObject({ ok: true });
     expect(harness.sentLines.at(-1)).toBe(`S 23 0 0 1\n`);
@@ -336,7 +333,7 @@ describe("startTowerController", () => {
     harness.advanceClock(elapsed);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play.mock.calls).toEqual([long
       ? [expect.any(AbortSignal), MILESTONE_SCORES[DEFAULT_TOWER_SETTINGS.milestoneTune]]
       : [expect.any(AbortSignal), SUCCESS_CHIME_SCORES.rise, "direct"]]);
@@ -356,7 +353,7 @@ describe("startTowerController", () => {
     harness.resolveInitialSettings({ ...DEFAULT_TOWER_SETTINGS, ...choice });
     await flushMicrotasks();
     harness.setWorkspaces([ws("w1", status)]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal), notes, "direct");
     expect(notes.reduce((total, [ms]) => total + ms, 0)).toBeLessThan(500);
     expect(harness.sentLines.filter(line => line === wire)).toHaveLength(result === "unavailable" ? 1 : 0);
@@ -373,7 +370,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal), MILESTONE_SCORES["mozart-march"]);
     await dispose();
   });
@@ -426,11 +423,11 @@ describe("startTowerController", () => {
     const play = vi.fn<Playback>().mockResolvedValue("played");
     const { harness, dispose } = startWithHarness([ws("w1", "needs_input")], play);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(await harness.callTestRpc("preview_tune")).toMatchObject({ ok: false });
     expect(play).not.toHaveBeenCalled();
     harness.setWorkspaces([ws("w1", "done")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(await harness.callTestRpc("preview_tune")).toMatchObject({ ok: true });
     expect(play).toHaveBeenCalledOnce();
     await dispose();
@@ -445,10 +442,10 @@ describe("startTowerController", () => {
     expect(await harness.callTestRpc("all_on")).toMatchObject({ ok: true });
     expect(harness.sentLines.at(-1)).toBe(on);
     harness.advanceClock(TEST_HOLD_MS - 1);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(TEST_HOLD_MS - 1);
     expect(harness.sentLines.at(-1)).toBe(on);
     harness.advanceClock(1);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(1);
     expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS}\n`);
     expect(harness.sentLines.some(line => line.startsWith("C "))).toBe(false);
     await dispose();
@@ -470,7 +467,7 @@ describe("startTowerController", () => {
     harness.setWorkspaces([ws("w1", outcomeKind === "completed" ? "attention" : "done")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: outcomeKind === "completed"
       ? { kind: "completed" } : { kind: "canceled", reason: "operator canceled" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledTimes(Number(long));
     expect(harness.sentLines.filter((line) => line === "C F\n")).toHaveLength(outcomeKind === "completed" && !long ? 1 : 0);
     await dispose();
@@ -492,7 +489,7 @@ describe("startTowerController", () => {
     harness.advanceClock(5 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).not.toHaveBeenCalled();
     expect(harness.sentLines.at(-1)).toBe("C F\n");
     await dispose();
@@ -509,8 +506,8 @@ describe("startTowerController", () => {
     await harness.emitHook("agent.turn.before", turn());
     harness.advanceClock(31 * 60_000);
     const finishing = harness.callSyncWorkspacesRpc([{ ...local, status: "attention" }], 2);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
-    harness.advanceClock(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
+    harness.advanceClock(STEP_MS);
     await finishing;
     const updating = harness.callSyncWorkspacesRpc([
       { ...local, status: "attention" }, { id: "remote:w2", status: "running", background: false },
@@ -555,16 +552,16 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     await harness.emitHook("agent.turn.before", short);
     await harness.emitHook("agent.turn.after", { ...long, outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...short, outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).not.toHaveBeenCalled();
     expect(harness.sentLines.at(-1)).toBe("C F\n");
     await dispose();
   });
 
-  it.each([false, true])("preserves a reserved stock chirp on ordinary handoff, not a blocked one (%s)", async (blocked) => {
+  it.each([false, true])("keeps a reserved milestone cue on steady attention, cancels on blocked (%s)", async (blocked) => {
     vi.useFakeTimers();
     const play = vi.fn(async () => "played" as const);
     const { harness, dispose } = startWithHarness([ws("w1", "running")], play);
@@ -573,13 +570,13 @@ describe("startTowerController", () => {
     await harness.emitHook("agent.turn.before", turn());
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).not.toContain("C F\n");
     await harness.callSyncWorkspacesRpc([{ id: "local:w1", status: blocked ? "needs_input" : "attention", background: false }], 2);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
     await vi.advanceTimersByTimeAsync(6_000);
-    expect(harness.sentLines.filter((line) => line === "C F\n")).toHaveLength(blocked ? 0 : 1);
-    expect(play).not.toHaveBeenCalled();
+    expect(play).toHaveBeenCalledTimes(blocked ? 0 : 1);
+    expect(harness.sentLines.filter((line) => line === "C F\n")).toHaveLength(0);
     await dispose();
   });
 
@@ -593,10 +590,10 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     harness.setWorkspaces([ws("w1", "done")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe("S 0 0 0\n");
     expect(harness.sentLines).not.toContain("C F\n");
     await dispose();
@@ -611,17 +608,17 @@ describe("startTowerController", () => {
     await harness.emitHook("agent.turn.before", turn());
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).not.toContain("C F\n");
     harness.advanceClock(6_000);
     await vi.advanceTimersByTimeAsync(6_000);
     expect(harness.sentLines.filter((line) => line === "C F\n")).toHaveLength(1);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
     harness.setWorkspaces([ws("w1", "running")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     harness.advanceClock(CHIRP_COOLDOWN_MS + 1);
     harness.setWorkspaces([ws("w1", "attention")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).not.toHaveBeenCalled();
     expect(harness.sentLines.filter((line) => line === "C F\n")).toHaveLength(2);
     await dispose();
@@ -638,7 +635,7 @@ describe("startTowerController", () => {
     harness.setWorkspaces([ws("w1", "attention")]);
     const sibling = { ...turn("w1", "other-turn"), agent: { ...turn().agent, id: "other-agent" } };
     await harness.emitHook("agent.turn.after", { ...sibling, outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
     await vi.advanceTimersByTimeAsync(6_000);
     expect(play).not.toHaveBeenCalled();
@@ -658,7 +655,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...own, outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     expect(harness.sentLines).not.toContain("C F\n");
     await dispose();
@@ -679,7 +676,7 @@ describe("startTowerController", () => {
     if (reason === "new sibling") harness.setRoster([own.agent, sibling.agent]);
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     // The long turn's hook gets here first, even though the sibling produced
     // the observed workspace edge. Archived siblings remain in the roster.
     await harness.emitHook("agent.turn.after", { ...own, outcome: { kind: "completed" } });
@@ -702,7 +699,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     expect(stop).not.toHaveBeenCalled();
     if (event === "mute") {
@@ -711,7 +708,7 @@ describe("startTowerController", () => {
     } else {
       const send = vi.spyOn(harness.transport, "sendLine").mockResolvedValueOnce(false);
       harness.setWorkspaces([ws("w1", "attention"), ws("w2", "needs_input")]);
-      await vi.advanceTimersByTimeAsync(POLL_MS);
+      await vi.advanceTimersByTimeAsync(STEP_MS);
       expect(send).toHaveBeenCalledWith(`S 23 9 0\n`);
       expect(stop.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
     }
@@ -730,7 +727,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     const chirpsOff = { ...DEFAULT_TOWER_SETTINGS, chirpOnFinished: false };
     harness.emitSettings(chirpsOff);
@@ -786,7 +783,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenNthCalledWith(1, expect.any(AbortSignal), MILESTONE_SCORES[DEFAULT_TOWER_SETTINGS.milestoneTune]);
     const customFallback = result === "unavailable" && successChime !== "stock";
     if (customFallback) expect(play).toHaveBeenNthCalledWith(2, expect.any(AbortSignal), SUCCESS_CHIME_SCORES.rise, "direct");
@@ -808,10 +805,10 @@ describe("startTowerController", () => {
     harness.advanceClock(5 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).not.toHaveBeenCalled();
     harness.setWorkspaces([ws("w1", "attention"), ws("w2", "needs_input")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     const callsBeforeReply = play.mock.calls.slice();
     finishRoster();
     await flushMicrotasks();
@@ -833,15 +830,15 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     const signal = play.mock.calls[0][0];
     harness.setWorkspaces([ws("w1", "done")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe("S 0 0 0\n");
     expect(signal.aborted).toBe(false);
     harness.setWorkspaces([ws("w2", "needs_input")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(signal.aborted).toBe(true);
     expect(harness.sentLines.at(-1)).toBe("C B\n");
     await dispose();
@@ -859,11 +856,11 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     const send = vi.spyOn(harness.transport, "sendLine").mockResolvedValueOnce(false);
     harness.setWorkspaces([ws("w2", "needs_input")]);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(send).toHaveBeenCalledWith(`S 23 0 0\n`);
     expect(play.mock.calls[0][0].aborted).toBe(true);
     await dispose();
@@ -882,7 +879,7 @@ describe("startTowerController", () => {
     harness.advanceClock(31 * 60_000);
     harness.setWorkspaces([ws("w1", "attention")]);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(play).toHaveBeenCalledOnce();
     harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, soundEnabled: false });
     await flushMicrotasks();
@@ -896,7 +893,7 @@ describe("startTowerController", () => {
     vi.useFakeTimers();
     const { harness, dispose } = startWithHarness([ws("w1", "running")]);
 
-    await vi.advanceTimersByTimeAsync(POLL_MS * 2);
+    await vi.advanceTimersByTimeAsync(STEP_MS * 2);
     expect(harness.sentLines).toEqual([]);
 
     harness.resolveInitialSettings({ ...DEFAULT_TOWER_SETTINGS, enabled: false });
@@ -916,8 +913,8 @@ describe("startTowerController", () => {
     expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
 
     harness.setWorkspaces([ws("w1", "attention"), ws("w2", "running")]);
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).toEqual([
       `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
       `S 0 9 ${DEFAULT_BRIGHTNESS}\n`,
@@ -927,7 +924,7 @@ describe("startTowerController", () => {
     /* Second finished chirp within cooldown is suppressed */
     harness.setWorkspaces([ws("w1", "attention"), ws("w2", "attention")]);
     harness.advanceClock(CHIRP_COOLDOWN_MS / 2);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).toEqual([
       `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
       `S 0 9 ${DEFAULT_BRIGHTNESS}\n`,
@@ -938,13 +935,13 @@ describe("startTowerController", () => {
     /* Blocked chirp overrides cooldown */
     harness.setWorkspaces([ws("w1", "needs_input"), ws("w2", "attention")]);
     harness.advanceClock(100);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe("C B\n");
 
     /* Moving both to done turns off immediately with no chirp */
     harness.setWorkspaces([ws("w1", "done"), ws("w2", "done")]);
-    harness.advanceClock(POLL_MS * 2);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS * 2);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe("S 0 0 0\n");
 
     await dispose();
@@ -962,8 +959,8 @@ describe("startTowerController", () => {
     expect(harness.sentLines.at(-1)).toBe(`S 23 0 0\n`);
 
     /* Poll during hold window does not clobber the red test preview */
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe(`S 23 0 0\n`);
 
     /* Sync Live cancels hold immediately and restores Blue */
@@ -978,15 +975,20 @@ describe("startTowerController", () => {
 
   it("re-pushes steady lights after USB detach/reattach and re-evaluates on includeBackground toggle", async () => {
     vi.useFakeTimers();
-    const { harness, dispose } = startWithHarness([ws("w1", "running"), ws("bg1", "attention", true)]);
+    const { harness, dispose } = startWithHarness(
+      [ws("w1", "running"), ws("bg1", "attention", true)],
+      undefined,
+      undefined,
+      STEP_MS,
+    );
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
     expect(harness.sentLines).toEqual([`S 0 0 ${DEFAULT_BRIGHTNESS}\n`]);
 
     /* Simulate USB unplug/replug while workspace status is unchanged */
     harness.setConnected(false);
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).toEqual([
       `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
       `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
@@ -1000,22 +1002,13 @@ describe("startTowerController", () => {
     await dispose();
   });
 
-  it("mirrors remote gateway workspaces via client sync, suppresses handoff chirps, and falls back to CLI after TTL", async () => {
+  it("keeps client sync state across idle gaps", async () => {
     vi.useFakeTimers();
     const { harness, dispose } = startWithHarness([ws("w1", "attention")]);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
     expect(harness.sentLines).toEqual([`S 0 9 0\n`]);
-    const fetchesBeforeClient = harness.cliFetchCount();
-
-    /* Initial handoff from CLI -> client carries host-prefixed IDs without a spurious chirp */
-    await harness.callSyncWorkspacesRpc(
-      [{ id: "local:w1", status: "attention", background: false }],
-      2,
-    );
-    expect(harness.sentLines).toEqual([`S 0 9 0\n`]);
     expect(harness.getStatusRpc().syncSource).toBe("client");
-    expect(harness.getStatusRpc().syncedHosts).toBe(2);
 
     /* Remote host workspace blocking immediately turns Red + plays blocked chirp */
     harness.advanceClock(200);
@@ -1031,33 +1024,22 @@ describe("startTowerController", () => {
       `S 23 9 0\n`,
       "C B\n",
     ]);
+    expect(harness.getStatusRpc().syncSource).toBe("client");
+    expect(harness.getStatusRpc().syncedHosts).toBe(2);
 
-    /* While client sync is fresh, poll timer skips redundant CLI fetches */
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
-    expect(harness.cliFetchCount()).toBe(fetchesBeforeClient);
-
-    /* Once client sync expires, server falls back cleanly to local CLI without spurious chirp */
-    harness.advanceClock(CLIENT_SYNC_TTL_MS + POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
-    expect(harness.cliFetchCount()).toBeGreaterThan(fetchesBeforeClient);
-    expect(harness.getStatusRpc().syncSource).toBe("cli");
-    expect(harness.sentLines.at(-1)).toBe(`S 0 9 0\n`);
+    /* Long client idle gaps must preserve remote state */
+    harness.advanceClock(IDLE_GAP_MS);
+    await vi.advanceTimersByTimeAsync(IDLE_GAP_MS);
+    expect(harness.getStatusRpc().syncSource).toBe("client");
+    expect(harness.getStatusRpc().syncedHosts).toBe(2);
+    expect(harness.sentLines.at(-1)).toBe("C B\n");
 
     await dispose();
   });
 
   it("sends periodic keepalive frames while connected so firmware stays out of lamp mode", async () => {
     vi.useFakeTimers();
-    const harness = createHarness([ws("w1", "running")]);
-    const dispose = startTowerController(harness.server, {
-      transport: harness.transport,
-      fetchWorkspaces: async () => ({ ok: true, workspaces: [ws("w1", "running")] }),
-      pollIntervalMs: POLL_MS,
-      testHoldMs: TEST_HOLD_MS,
-      coldWakeResendMs: 0,
-      keepaliveIntervalMs: 500,
-    });
+    const { harness, dispose } = startWithHarness([ws("w1", "running")], undefined, undefined, 500);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
 
@@ -1083,8 +1065,8 @@ describe("startTowerController", () => {
 
     /* Mirroring stays quiet so the white channels survive, but counts still track */
     harness.setWorkspaces([ws("w1", "attention")]);
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.filter((line) => line.startsWith("S "))).toHaveLength(1);
     expect(harness.getStatusRpc().counts.finished).toBe(1);
 
@@ -1100,7 +1082,7 @@ describe("startTowerController", () => {
 
   it("re-asserts a held lamp after a USB drop and follows brightness changes", async () => {
     vi.useFakeTimers();
-    const { harness, dispose } = startWithHarness([ws("w1", "running")]);
+    const { harness, dispose } = startWithHarness([ws("w1", "running")], undefined, undefined, STEP_MS);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
 
@@ -1109,8 +1091,8 @@ describe("startTowerController", () => {
 
     /* A drop must not silence the plugin: the lamp frame is what reopens the port */
     harness.setConnected(false);
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.filter((line) => line === `L ${DEFAULT_BRIGHTNESS}\n`)).toHaveLength(2);
     expect(harness.sentLines.filter((line) => line.startsWith("S "))).toHaveLength(1);
     expect(harness.getStatusRpc().lamp).toBe(true);
@@ -1134,8 +1116,8 @@ describe("startTowerController", () => {
     await flushMicrotasks();
 
     harness.setWorkspaces([ws("w1", "attention")]);
-    harness.advanceClock(POLL_MS);
-    await vi.advanceTimersByTimeAsync(POLL_MS);
+    harness.advanceClock(STEP_MS);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines.at(-1)).toBe(`S 0 9 0\n`);
     expect(harness.sentLines.filter((line) => line.startsWith("C "))).toEqual([]);
 

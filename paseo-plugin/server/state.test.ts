@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import { BRIGHTNESS_RANGE, DEFAULT_BRIGHTNESS } from "../shared/constants";
 import { DEFAULT_TOWER_SETTINGS } from "../shared/contracts";
 import {
+  WorkspaceEntrySchema,
   clampBrightness,
   computeTowerTransition,
   formatChirpCommand,
   formatLampCommand,
   formatStateCommand,
-  parseWorkspaceCliOutput,
   summarizeWorkspaces,
   type NormalizedWorkspace,
 } from "./state";
@@ -59,27 +59,26 @@ describe("summarizeWorkspaces", () => {
   });
 });
 
-describe("parseWorkspaceCliOutput", () => {
-  it("prefers indicator over status and rejects invalid JSON or malformed entries", () => {
-    const valid = parseWorkspaceCliOutput(
-      JSON.stringify([
-        { workspaceId: "w1", status: "done", indicator: "attention", background: false },
-        { id: "w2", status: "running", archivedAt: "2026-12-22T00:00:00Z" },
-      ]),
-    );
-    expect(valid).toEqual({
-      ok: true,
-      workspaces: [
-        { id: "w1", status: "attention", background: false, archived: false },
-        { id: "w2", status: "running", background: false, archived: true },
-      ],
-    });
+describe("WorkspaceEntrySchema", () => {
+  it("prefers indicator over status, tracks archivedAt, and rejects entries without an id", () => {
+    expect(
+      WorkspaceEntrySchema.parse({
+        workspaceId: "w1",
+        status: "done",
+        indicator: "attention",
+        background: false,
+      }),
+    ).toEqual({ id: "w1", status: "attention", background: false, archived: false });
 
-    const badJson = parseWorkspaceCliOutput("{not-json");
-    expect(badJson.ok).toBe(false);
+    expect(
+      WorkspaceEntrySchema.parse({
+        id: "w2",
+        status: "running",
+        archivedAt: "2026-12-22T00:00:00Z",
+      }),
+    ).toEqual({ id: "w2", status: "running", background: false, archived: true });
 
-    const missingId = parseWorkspaceCliOutput(JSON.stringify([{ status: "running" }]));
-    expect(missingId.ok).toBe(false);
+    expect(WorkspaceEntrySchema.safeParse({ status: "running" }).success).toBe(false);
   });
 });
 

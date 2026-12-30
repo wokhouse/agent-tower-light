@@ -23,32 +23,6 @@ export const WorkspaceEntrySchema = z
 
 export type NormalizedWorkspace = z.infer<typeof WorkspaceEntrySchema>;
 
-export const WorkspaceCliOutputSchema = z.array(WorkspaceEntrySchema);
-
-export type ParseWorkspacesResult =
-  | { readonly ok: true; readonly workspaces: readonly NormalizedWorkspace[] }
-  | { readonly ok: false; readonly error: string };
-
-const parseJsonUnknown = (text: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch {
-    return { ok: false };
-  }
-};
-
-export const parseWorkspaceCliOutput = (stdout: string): ParseWorkspacesResult => {
-  const json = parseJsonUnknown(stdout);
-  if (!json.ok) {
-    return { ok: false, error: "paseo CLI returned invalid JSON" };
-  }
-  const parsed = WorkspaceCliOutputSchema.safeParse(json.value);
-  if (!parsed.success) {
-    return { ok: false, error: `paseo CLI JSON schema mismatch: ${parsed.error.message}` };
-  }
-  return { ok: true, workspaces: parsed.data };
-};
-
 export interface TowerSnapshot {
   readonly blockedIds: ReadonlySet<string>;
   readonly finishedIds: ReadonlySet<string>;

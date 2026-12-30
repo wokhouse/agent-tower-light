@@ -1,20 +1,10 @@
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
-import { execCommand } from "@getpaseo/plugin/server";
 import {
   CHIRP_COOLDOWN_MS,
-  CLIENT_SYNC_TTL_MS,
-  CLI_TIMEOUT_MS,
   COLD_WAKE_RESEND_MS,
-  HOMEBREW_PASEO_BIN_PATH,
   KEEPALIVE_INTERVAL_MS,
-  PASEO_APP_BIN_PATH,
-  POLL_INTERVAL_MS,
   TEST_HOLD_MS,
-  USR_LOCAL_PASEO_BIN_PATH,
 } from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
@@ -41,14 +31,11 @@ import {
   formatLampCommand,
   formatStateCommand,
   lightsEqual,
-  parseWorkspaceCliOutput,
   type NormalizedWorkspace,
-  type ParseWorkspacesResult,
   type TowerSnapshot,
 } from "./state";
 import { createTowerTransport, type TowerTransport } from "./usb";
 
-const LOCAL_HOST_COUNT = 1;
 // A matching attention update usually arrives immediately. Do not carry a
 // completion forward to an unrelated success after a source gap or restart.
 const MILESTONE_MATCH_MS = 15_000;
@@ -56,12 +43,9 @@ const MILESTONE_HOOK_WAIT_MS = 5_000;
 
 export interface TowerControllerDeps {
   readonly transport?: TowerTransport;
-  readonly fetchWorkspaces?: () => Promise<ParseWorkspacesResult>;
   readonly now?: () => number;
-  readonly pollIntervalMs?: number;
   readonly testHoldMs?: number;
   readonly coldWakeResendMs?: number;
-  readonly clientSyncTtlMs?: number;
   readonly keepaliveIntervalMs?: number;
 }
 
@@ -74,16 +58,13 @@ interface ControllerState {
   lastSentInverted: boolean | null;
   lastChirpAt: number;
   testHoldUntil: number;
-  lastClientSyncAt: number | null;
   lastClientWorkspaces: readonly NormalizedWorkspace[] | null;
   activeSource: SyncSource;
   syncedHosts: number;
   lampEngaged: boolean;
   lastSentLampBrightness: number | null;
-  lastLoggedError: string | null;
-  refreshInFlight: boolean;
   disposed: boolean;
-  pollTimer: ReturnType<typeof setInterval> | null;
+  testHoldTimer: ReturnType<typeof setTimeout> | null;
   keepaliveTimer: ReturnType<typeof setInterval> | null;
 }
 
@@ -131,39 +112,6 @@ const isSoleWorkspaceAgent = async (paseo: PaseoApi, workspaceId: string, agentI
   }
 };
 
-const resolvePaseoBinary = (): string => {
-  const candidates = [
-    join(homedir(), ".local", "bin", "paseo"),
-    PASEO_APP_BIN_PATH,
-    HOMEBREW_PASEO_BIN_PATH,
-    USR_LOCAL_PASEO_BIN_PATH,
-    join(dirname(process.execPath), "paseo"),
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? "paseo";
-};
-
-const fetchWorkspacesFromCli = async (
-  paseoBin: string,
-  includeBackground: boolean,
-): Promise<ParseWorkspacesResult> => {
-  const args = includeBackground
-    ? ["workspace", "ls", "--background", "--json"]
-    : ["workspace", "ls", "--json"];
-  const result = await execCommand(paseoBin, args, {
-    timeout: CLI_TIMEOUT_MS,
-  }).then(
-    (res) => ({ ok: true as const, stdout: res.stdout }),
-    (error: unknown) => ({
-      ok: false as const,
-      error: error instanceof Error ? error.message : String(error),
-    }),
-  );
-  if (!result.ok) {
-    return { ok: false, error: `paseo CLI failed (${paseoBin}): ${result.error}` };
-  }
-  return parseWorkspaceCliOutput(result.stdout);
-};
-
 const fetchWorkspacesFromApi = async (
   paseo: PaseoApi,
 ): Promise<readonly NormalizedWorkspace[] | null> => {
@@ -192,20 +140,14 @@ export const startTowerController = (
   server: PluginServerContext,
   deps: TowerControllerDeps = {},
 ): (() => Promise<void>) => {
-  const paseoBin = resolvePaseoBinary();
   const transport = deps.transport ?? createTowerTransport();
-  const fetchWorkspaces =
-    deps.fetchWorkspaces ??
-    (() => fetchWorkspacesFromCli(paseoBin, state.settings.includeBackground));
   const now = deps.now ?? (() => Date.now());
   const elapsedNow = deps.now ?? (() => performance.now());
-  const pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS;
   const testHoldMs = deps.testHoldMs ?? TEST_HOLD_MS;
   const coldWakeResendMs = deps.coldWakeResendMs ?? COLD_WAKE_RESEND_MS;
-  const clientSyncTtlMs = deps.clientSyncTtlMs ?? CLIENT_SYNC_TTL_MS;
   const keepaliveIntervalMs = deps.keepaliveIntervalMs ?? KEEPALIVE_INTERVAL_MS;
 
-  console.log(`[agent-tower-light] Starting controller (paseo=${paseoBin})`);
+  console.log("[agent-tower-light] Starting controller (client sync only)");
 
   const state: ControllerState = {
     settings: DEFAULT_TOWER_SETTINGS,
@@ -216,16 +158,13 @@ export const startTowerController = (
     lastSentInverted: null,
     lastChirpAt: 0,
     testHoldUntil: 0,
-    lastClientSyncAt: null,
     lastClientWorkspaces: null,
     activeSource: "none",
     syncedHosts: 0,
     lampEngaged: false,
     lastSentLampBrightness: null,
-    lastLoggedError: null,
-    refreshInFlight: false,
     disposed: false,
-    pollTimer: null,
+    testHoldTimer: null,
     keepaliveTimer: null,
   };
 
@@ -370,13 +309,8 @@ export const startTowerController = (
     return candidates.get(workspaceId) ?? (checking?.workspaceId === workspaceId ? checking : null);
   };
 
-  const selectSource = (source: Exclude<SyncSource, "none">, workspaces: readonly NormalizedWorkspace[]): boolean => {
+  const selectSource = (source: Exclude<SyncSource, "none">): boolean => {
     if (state.activeSource === source) return false;
-    // The first new-source snapshot cannot correlate turns across sources.
-    // Keep the already reserved stock cue unless the new snapshot is blocked.
-    if (pending && !computeTowerTransition(null, workspaces, state.settings).snapshot.lights.blocked) {
-      settlePending(false);
-    }
     cancelSuccess();
     for (const run of candidates.values()) if (run.finishedAt !== null) forgetCandidate(run);
     state.activeSource = source;
@@ -394,9 +328,6 @@ export const startTowerController = (
       hostLookupInFlight = false;
     });
   };
-
-  const isClientSyncFresh = (): boolean =>
-    state.lastClientSyncAt !== null && now() - state.lastClientSyncAt < clientSyncTtlMs;
 
   const applySettingsState = (
     settingsState: PluginSettingsState<typeof TowerSettingsSchema>,
@@ -480,8 +411,7 @@ export const startTowerController = (
         forgetCandidate(run);
         continue;
       }
-      const id = source === "cli" ? run.workspaceId
-        : source === "client" && localHostId ? `${localHostId}:${run.workspaceId}` : undefined;
+      const id = source === "client" && localHostId ? `${localHostId}:${run.workspaceId}` : undefined;
       if (!id || !finishedEdges.includes(id)) continue;
       if (!run.attentionSeen && !suppressChirp && !inTestHold && !newlyBlocked &&
           chirp === "finished" && finishedEdges.length === 1 && state.settings.milestoneEnabled && transport.playMilestone &&
@@ -562,76 +492,56 @@ export const startTowerController = (
     await startShort("finished");
   };
 
-  const refreshFromSource = async (
-    forceWrite = false,
-    suppressChirp = false,
-  ): Promise<void> => {
-    if (state.disposed || !state.settingsLoaded || state.refreshInFlight) {
+  const reapplyClientState = async (forceWrite = false): Promise<void> => {
+    if (state.lastClientWorkspaces === null) {
       return;
     }
-    if (isClientSyncFresh()) {
-      if (forceWrite && state.lastClientWorkspaces !== null) {
-        await applyWorkspaces(state.lastClientWorkspaces, true, suppressChirp);
-      }
-      return;
-    }
-
-    state.refreshInFlight = true;
-    const outcome = await fetchWorkspaces();
-    if (state.disposed || isClientSyncFresh()) {
-      state.refreshInFlight = false;
-      if (forceWrite && !state.disposed && state.lastClientWorkspaces !== null) {
-        await applyWorkspaces(state.lastClientWorkspaces, true, suppressChirp);
-      }
-      return;
-    }
-    if (!outcome.ok) {
-      state.refreshInFlight = false;
-      if (state.lastLoggedError !== outcome.error) {
-        state.lastLoggedError = outcome.error;
-        console.error(`[agent-tower-light] ${outcome.error}`);
-      }
-      return;
-    }
-    state.lastLoggedError = null;
-    const sourceChanged = selectSource("cli", outcome.workspaces);
-    state.syncedHosts = LOCAL_HOST_COUNT;
-    await applyWorkspaces(outcome.workspaces, forceWrite, suppressChirp || sourceChanged, "cli").finally(
-      () => {
-        state.refreshInFlight = false;
-      },
-    );
+    await applyWorkspaces(state.lastClientWorkspaces, forceWrite, true, "client");
   };
 
-  const triggerBackgroundRefresh = (): Promise<void> => {
-    void refreshFromSource(false);
-    return Promise.resolve();
+  const clearTestHoldTimer = (): void => {
+    if (state.testHoldTimer !== null) {
+      clearTimeout(state.testHoldTimer);
+      state.testHoldTimer = null;
+    }
   };
 
-  const startPolling = (): void => {
-    if (state.disposed || state.pollTimer !== null) {
+  const endTestHold = (): void => {
+    state.testHoldUntil = 0;
+    clearTestHoldTimer();
+  };
+
+  const scheduleTestHoldRestore = (): void => {
+    clearTestHoldTimer();
+    state.testHoldUntil = now() + testHoldMs;
+    state.testHoldTimer = setTimeout(() => {
+      state.testHoldTimer = null;
+      if (state.disposed) {
+        return;
+      }
+      void reapplyClientState(false);
+    }, testHoldMs);
+  };
+
+  const startKeepalive = (): void => {
+    if (state.disposed || state.keepaliveTimer !== null || keepaliveIntervalMs <= 0) {
       return;
     }
-    state.pollTimer = setInterval(() => {
-      void refreshFromSource(false);
-    }, pollIntervalMs);
-    if (keepaliveIntervalMs > 0) {
-      state.keepaliveTimer = setInterval(() => {
+    state.keepaliveTimer = setInterval(() => {
+      if (state.disposed) {
+        return;
+      }
+      void transport.checkConnection().then((connected) => {
         if (state.disposed) {
           return;
         }
-        void transport.checkConnection().then((connected) => {
-          if (state.disposed) {
-            return;
-          }
-          if (connected) {
-            void transport.sendLine("K\n");
-          } else {
-            void refreshFromSource(true, true);
-          }
-        });
-      }, keepaliveIntervalMs);
-    }
+        if (connected) {
+          void transport.sendLine("K\n");
+        } else {
+          void reapplyClientState(true);
+        }
+      });
+    }, keepaliveIntervalMs);
   };
 
   const settingsHandle = server.registerSettings(towerSettings);
@@ -650,8 +560,11 @@ export const startTowerController = (
         return;
       }
       state.settingsLoaded = true;
-      startPolling();
-      return refreshFromSource(true);
+      startKeepalive();
+      if (!state.settings.enabled) {
+        return pushLightsToHardware(EMPTY_LIGHTS, true).then(() => undefined);
+      }
+      return reapplyClientState(true);
     });
 
   const unsubscribeSettings = settingsHandle.subscribe((updated) => {
@@ -666,7 +579,7 @@ export const startTowerController = (
       (milestone === null || milestone.kind === "finished");
     const blockedStop = before.chirpOnBlocked && !state.settings.chirpOnBlocked && milestone?.kind === "blocked";
     if (globalStop || finishedStop || blockedStop) void stopMilestone(true);
-    state.testHoldUntil = 0;
+    endTestHold();
     if (!state.settingsLoaded) {
       return;
     }
@@ -676,11 +589,11 @@ export const startTowerController = (
       void pushLightsToHardware(EMPTY_LIGHTS, true);
       return;
     }
-    void refreshFromSource(true, true);
+    void reapplyClientState(true);
   });
 
   const hookCleanups = [
-    server.addHook("agent.turn.before", ({ agent, turnId }, { paseo }) => {
+    server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
       if (transport.playMilestone && agent.workspaceId) {
         learnLocalHost(paseo);
         const existing = turns.get(agent.id);
@@ -705,9 +618,8 @@ export const startTowerController = (
           }
         }
       }
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.turn.after", ({ agent, turnId, outcome }) => {
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
       const run = turns.get(agent.id);
       if (run && run.turnId === turnId) {
         turns.delete(agent.id);
@@ -727,45 +639,37 @@ export const startTowerController = (
           invalidateCandidate(agent.workspaceId);
         }
       }
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.permission.before", ({ agent, request }) => {
+    server.addHook("agent.permission.before", async ({ agent, request }) => {
       const run = turns.get(agent.id);
       if (run) {
         run.waitingFor.add(request.id);
         run.pausedSince ??= elapsedNow();
       }
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.permission.after", ({ agent, requestId }) => {
+    server.addHook("agent.permission.after", async ({ agent, requestId }) => {
       const run = turns.get(agent.id);
       if (run && run.waitingFor.delete(requestId) && run.waitingFor.size === 0 && run.pausedSince !== null) {
         run.pausedMs += elapsedNow() - run.pausedSince;
         run.pausedSince = null;
       }
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.create.after", ({ agent }) => {
+    server.addHook("agent.create.after", async ({ agent }) => {
       if (agent.workspaceId) {
         const run = cueForWorkspace(agent.workspaceId);
         if (run && run.agentId !== agent.id) invalidateCandidate(agent.workspaceId);
       }
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.close.after", ({ agent }) => {
+    server.addHook("agent.close.after", async ({ agent }) => {
       turns.delete(agent.id);
       if (agent.workspaceId) invalidateCandidate(agent.workspaceId);
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("agent.archive.after", ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }) => {
       if (agent.workspaceId) invalidateCandidate(agent.workspaceId);
-      return triggerBackgroundRefresh();
     }),
-    server.addHook("workspace.create.after", () => triggerBackgroundRefresh()),
-    server.addHook("workspace.archive.after", ({ workspace }) => {
+    server.addHook("workspace.archive.after", async ({ workspace }) => {
       invalidateCandidate(workspace.id);
       for (const [id, run] of turns) if (run.workspaceId === workspace.id) turns.delete(id);
-      return triggerBackgroundRefresh();
     }),
   ];
 
@@ -790,8 +694,7 @@ export const startTowerController = (
       background: entry.background,
       archived: false,
     }));
-    const sourceChanged = selectSource("client", normalized);
-    state.lastClientSyncAt = now();
+    const sourceChanged = selectSource("client");
     state.lastClientWorkspaces = normalized;
     state.syncedHosts = input.hostCount;
     if (sourceChanged) {
@@ -804,15 +707,13 @@ export const startTowerController = (
   });
 
   const renderCurrentState = async (paseo: PaseoApi): Promise<void> => {
-    if (isClientSyncFresh() && state.lastClientWorkspaces !== null) {
-      await applyWorkspaces(state.lastClientWorkspaces, true, true);
+    if (state.lastClientWorkspaces !== null) {
+      await reapplyClientState(true);
       return;
     }
     const apiWorkspaces = await fetchWorkspacesFromApi(paseo);
     if (apiWorkspaces !== null) {
       await applyWorkspaces(apiWorkspaces, true, true);
-    } else {
-      await refreshFromSource(true, true);
     }
   };
 
@@ -865,6 +766,7 @@ export const startTowerController = (
     if (milestone !== null) await stopMilestone();
     const brightness = state.settings.brightness;
     if (action === "lamp_on") {
+      clearTestHoldTimer();
       const ok = await transport.sendLine(formatLampCommand(brightness));
       if (ok) {
         state.lampEngaged = true;
@@ -878,7 +780,7 @@ export const startTowerController = (
     if (action === "lamp_off") {
       state.lampEngaged = false;
       state.lastSentLampBrightness = null;
-      state.testHoldUntil = 0;
+      endTestHold();
       await renderCurrentState(paseo);
       const connected = transport.getStatus().connected;
       return {
@@ -887,7 +789,7 @@ export const startTowerController = (
       };
     }
     if (action === "sync") {
-      state.testHoldUntil = 0;
+      endTestHold();
       state.lampEngaged = false;
       state.lastSentLampBrightness = null;
       await renderCurrentState(paseo);
@@ -898,7 +800,7 @@ export const startTowerController = (
       };
     }
     if (action === "off") {
-      state.testHoldUntil = now() + testHoldMs;
+      scheduleTestHoldRestore();
       const ok = await transport.sendLine("O\n");
       if (ok) {
         state.lastSentLights = EMPTY_LIGHTS;
@@ -912,7 +814,7 @@ export const startTowerController = (
       finished: action === "all_on" || action === "finished",
       working: action === "all_on" || action === "working",
     };
-    state.testHoldUntil = now() + testHoldMs;
+    scheduleTestHoldRestore();
     const inverted = state.settings.invertLedOrder;
     const cmd = formatStateCommand(testLights, brightness, inverted);
     const waking = !isAnyLightOn(state.lastSentLights);
@@ -939,10 +841,7 @@ export const startTowerController = (
     state.disposed = true;
     cancelSuccess();
     const stopping = stopMilestone();
-    if (state.pollTimer !== null) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
+    clearTestHoldTimer();
     if (state.keepaliveTimer !== null) {
       clearInterval(state.keepaliveTimer);
       state.keepaliveTimer = null;
