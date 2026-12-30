@@ -55,11 +55,12 @@ interface FakeHarness {
 }
 
 const toSyncedWorkspaces = (workspaces: readonly NormalizedWorkspace[]): SyncedWorkspaceInput[] =>
-  workspaces.map((entry) => ({
-    id: entry.id.includes(":") ? entry.id : `local:${entry.id}`,
-    status: entry.status,
-    background: entry.background,
-  }));
+  workspaces
+    .filter((entry) => !entry.background)
+    .map((entry) => ({
+      id: entry.id.includes(":") ? entry.id : `local:${entry.id}`,
+      status: entry.status,
+    }));
 
 const flushMicrotasks = async (): Promise<void> => {
   await Promise.resolve();
@@ -501,7 +502,7 @@ describe("startTowerController", () => {
     const { harness, dispose } = startWithHarness([], play);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
-    const local = { id: "local:w1", status: "running", background: false };
+    const local = { id: "local:w1", status: "running" };
     await harness.callSyncWorkspacesRpc([local], 2);
     await harness.emitHook("agent.turn.before", turn());
     harness.advanceClock(31 * 60_000);
@@ -510,7 +511,7 @@ describe("startTowerController", () => {
     harness.advanceClock(STEP_MS);
     await finishing;
     const updating = harness.callSyncWorkspacesRpc([
-      { ...local, status: "attention" }, { id: "remote:w2", status: "running", background: false },
+      { ...local, status: "attention" }, { id: "remote:w2", status: "running" },
     ], 2);
     await vi.advanceTimersByTimeAsync(0);
     await updating;
@@ -528,7 +529,7 @@ describe("startTowerController", () => {
     const { harness, dispose } = startWithHarness([], play);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
-    const remote = { id: "remote:w1", status: "running", background: false, localWorkspaceId: "w1" };
+    const remote = { id: "remote:w1", status: "running", localWorkspaceId: "w1" };
     await harness.callSyncWorkspacesRpc([remote], 2);
     await harness.emitHook("agent.turn.before", turn());
     harness.advanceClock(31 * 60_000);
@@ -572,7 +573,7 @@ describe("startTowerController", () => {
     harness.setWorkspaces([ws("w1", "attention")]);
     await vi.advanceTimersByTimeAsync(STEP_MS);
     expect(harness.sentLines).not.toContain("C F\n");
-    await harness.callSyncWorkspacesRpc([{ id: "local:w1", status: blocked ? "needs_input" : "attention", background: false }], 2);
+    await harness.callSyncWorkspacesRpc([{ id: "local:w1", status: blocked ? "needs_input" : "attention" }], 2);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
     await vi.advanceTimersByTimeAsync(6_000);
     expect(play).toHaveBeenCalledTimes(blocked ? 0 : 1);
@@ -746,7 +747,7 @@ describe("startTowerController", () => {
     const { harness, dispose } = startWithHarness([], play);
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
-    const running = { id: "local:w1", status: "running", background: false };
+    const running = { id: "local:w1", status: "running" };
     const attention = { ...running, status: "attention" };
     await harness.callSyncWorkspacesRpc([running], 2);
     await harness.emitHook("agent.turn.before", turn());
@@ -758,7 +759,7 @@ describe("startTowerController", () => {
     await flushMicrotasks();
     expect(send).toHaveBeenCalledWith(`S 0 9 0\n`);
     await harness.emitHook("agent.turn.after", { ...turn(), outcome: { kind: "completed" } });
-    await harness.callSyncWorkspacesRpc([attention, { id: "remote:w2", status: "needs_input", background: false }], 2);
+    await harness.callSyncWorkspacesRpc([attention, { id: "remote:w2", status: "needs_input" }], 2);
     expect(send).toHaveBeenCalledWith(`S 23 9 0\n`);
     completeWrite(true);
     await finish;
@@ -965,7 +966,7 @@ describe("startTowerController", () => {
 
     /* Sync Live cancels hold immediately and restores Blue */
     const syncRes = await harness.callTestRpc("sync", [
-      { workspaceId: "w1", status: "running", background: false },
+      { workspaceId: "w1", status: "running" },
     ]);
     expect(syncRes.ok).toBe(true);
     expect(harness.sentLines.at(-1)).toBe(`S 0 0 ${DEFAULT_BRIGHTNESS}\n`);
@@ -973,7 +974,7 @@ describe("startTowerController", () => {
     await dispose();
   });
 
-  it("re-pushes steady lights after USB detach/reattach and re-evaluates on includeBackground toggle", async () => {
+  it("re-pushes steady lights after USB detach/reattach", async () => {
     vi.useFakeTimers();
     const { harness, dispose } = startWithHarness(
       [ws("w1", "running"), ws("bg1", "attention", true)],
@@ -994,11 +995,6 @@ describe("startTowerController", () => {
       `S 0 0 ${DEFAULT_BRIGHTNESS}\n`,
     ]);
 
-    /* Enabling includeBackground immediately turns Green on too */
-    harness.emitSettings({ ...DEFAULT_TOWER_SETTINGS, includeBackground: true });
-    await flushMicrotasks();
-    expect(harness.sentLines.at(-1)).toBe(`S 0 9 ${DEFAULT_BRIGHTNESS}\n`);
-
     await dispose();
   });
 
@@ -1008,14 +1004,14 @@ describe("startTowerController", () => {
     harness.resolveInitialSettings(DEFAULT_TOWER_SETTINGS);
     await flushMicrotasks();
     expect(harness.sentLines).toEqual([`S 0 9 0\n`]);
-    expect(harness.getStatusRpc().syncSource).toBe("client");
+    expect(harness.getStatusRpc().syncedHosts).toBe(1);
 
     /* Remote host workspace blocking immediately turns Red + plays blocked chirp */
     harness.advanceClock(200);
     await harness.callSyncWorkspacesRpc(
       [
-        { id: "local:w1", status: "attention", background: false },
-        { id: "remote-gpu:w9", status: "needs_input", background: false },
+        { id: "local:w1", status: "attention" },
+        { id: "remote-gpu:w9", status: "needs_input" },
       ],
       2,
     );
@@ -1024,13 +1020,11 @@ describe("startTowerController", () => {
       `S 23 9 0\n`,
       "C B\n",
     ]);
-    expect(harness.getStatusRpc().syncSource).toBe("client");
     expect(harness.getStatusRpc().syncedHosts).toBe(2);
 
     /* Long client idle gaps must preserve remote state */
     harness.advanceClock(IDLE_GAP_MS);
     await vi.advanceTimersByTimeAsync(IDLE_GAP_MS);
-    expect(harness.getStatusRpc().syncSource).toBe("client");
     expect(harness.getStatusRpc().syncedHosts).toBe(2);
     expect(harness.sentLines.at(-1)).toBe("C B\n");
 
@@ -1071,7 +1065,7 @@ describe("startTowerController", () => {
     expect(harness.getStatusRpc().counts.finished).toBe(1);
 
     const off = await harness.callTestRpc("lamp_off", [
-      { workspaceId: "w1", status: "attention", background: false },
+      { workspaceId: "w1", status: "attention" },
     ]);
     expect(off.ok).toBe(true);
     expect(harness.sentLines.at(-1)).toBe(`S 0 9 0\n`);

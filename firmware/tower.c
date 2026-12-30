@@ -221,7 +221,6 @@ static void pixels_off(void) {
     send_frame();
     delay_ms_raw(LATCH_DELAY_MS);
   }
-  rail_off();
 }
 
 static void show_frame(void) {

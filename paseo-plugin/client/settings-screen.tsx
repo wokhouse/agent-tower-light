@@ -320,11 +320,9 @@ export function TowerSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   );
 
   const syncSummary =
-    status?.syncSource === "client"
+    status && status.syncedHosts > 0
       ? `Live sync · ${status.syncedHosts} host${status.syncedHosts === 1 ? "" : "s"}`
-      : status?.syncSource === "cli"
-        ? "Local CLI fallback"
-        : null;
+      : "Waiting for live sync";
   const connectionSummary = status?.connected
     ? `Connected on ${status.port ?? "USB"}${syncSummary ? ` (${syncSummary})` : ""}`
     : (unavailableReason ?? status?.lastError ?? "Disconnected");

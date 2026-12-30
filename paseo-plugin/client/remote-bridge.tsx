@@ -1,9 +1,8 @@
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { useHosts, useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
-import { CLIENT_HEARTBEAT_MS } from "../shared/constants";
 import {
   DEFAULT_TOWER_SETTINGS,
   towerSettings,
@@ -97,7 +96,9 @@ function TowerStatusPopover({ theme }: PluginPopoverProps) {
           : (unavailableReason ?? status?.lastError ?? "Disconnected")}
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: BRIDGE_UI.bodyFontSize }}>
-        {`Sync: ${status?.syncSource === "client" ? "live multi-host" : (status?.syncSource ?? "none")} (${status?.syncedHosts ?? 0} host${status?.syncedHosts === 1 ? "" : "s"})`}
+        {status && status.syncedHosts > 0
+          ? `Sync: live (${status.syncedHosts} host${status.syncedHosts === 1 ? "" : "s"})`
+          : "Sync: waiting"}
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: BRIDGE_UI.bodyFontSize }}>
         {`Blocked ${status?.counts.blocked ?? 0} · Finished ${status?.counts.finished ?? 0} · Working ${status?.counts.working ?? 0}`}
@@ -167,7 +168,6 @@ export function TowerSidebarBridge({ host, openPopover, theme }: PluginSidebarIt
         group.items.map((ref) => ({
           id: `${ref.hostId}:${ref.id}`,
           status: group.key,
-          background: false,
         })),
       );
     const onlineCount = includeRemoteHosts
@@ -180,28 +180,15 @@ export function TowerSidebarBridge({ host, openPopover, theme }: PluginSidebarIt
     return { workspaces, hostCount: onlineCount, signature };
   }, [grouped, hosts, includeRemoteHosts]);
 
-  const latestPayloadRef = useRef(payload);
-  latestPayloadRef.current = payload;
+  const { status } = useTowerStatusView();
+  const needsResync = status !== null && status.syncedHosts === 0;
 
   useEffect(() => {
     void syncWorkspaces({
       workspaces: payload.workspaces,
       hostCount: payload.hostCount,
     }).catch(() => undefined);
-  }, [payload.signature, syncWorkspaces]);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const current = latestPayloadRef.current;
-      void syncWorkspaces({
-        workspaces: current.workspaces,
-        hostCount: current.hostCount,
-      }).catch(() => undefined);
-    }, CLIENT_HEARTBEAT_MS);
-    return () => clearInterval(timer);
-  }, [syncWorkspaces]);
-
-  const { status } = useTowerStatusView();
+  }, [payload.signature, needsResync, syncWorkspaces]);
 
   const lights = status?.lights;
   const dots = [

@@ -20,7 +20,6 @@ export const IOREG_TIMEOUT_MS = 3000;
 export const IOREG_MAX_BUFFER_BYTES = 1024 * 1024;
 export const CHIRP_COOLDOWN_MS = 1200;
 export const COLD_WAKE_RESEND_MS = 30;
-export const CLIENT_HEARTBEAT_MS = 5000;
 export const KEEPALIVE_INTERVAL_MS = 3000;
 export const TEST_HOLD_MS = 5000;
 export const CLOSE_WRITE_TIMEOUT_MS = 300;

@@ -63,17 +63,12 @@ export const TowerCountsSchema = z.object({
 
 export type TowerCounts = z.infer<typeof TowerCountsSchema>;
 
-export const SyncSourceSchema = z.enum(["client", "cli", "none"]);
-
-export type SyncSource = z.infer<typeof SyncSourceSchema>;
-
 export const TowerStatusSchema = z.object({
   connected: z.boolean(),
   port: z.string().nullable(),
   lastError: z.string().nullable(),
   lights: TowerLightsSchema,
   counts: TowerCountsSchema,
-  syncSource: SyncSourceSchema,
   syncedHosts: z.number().int().nonnegative(),
   lamp: z.boolean(),
 });
@@ -102,7 +97,6 @@ export type TowerTestAction = z.infer<typeof TowerTestActionSchema>;
 export const SyncedWorkspaceInputSchema = z.object({
   id: z.string().min(1),
   status: z.string().min(1),
-  background: z.boolean().default(false),
 });
 
 export type SyncedWorkspaceInput = z.infer<typeof SyncedWorkspaceInputSchema>;

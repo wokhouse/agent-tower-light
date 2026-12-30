@@ -8,7 +8,6 @@ const LIVE_STATUS: TowerStatus = {
   lastError: null,
   lights: { blocked: false, finished: false, working: true },
   counts: { blocked: 0, finished: 0, working: 1 },
-  syncSource: "client",
   syncedHosts: 1,
   lamp: false,
 };
